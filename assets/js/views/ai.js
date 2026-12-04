@@ -10,6 +10,15 @@
   const I = (n, c) => WD.icon(n, c);
   const esc = WD.esc;
 
+  const copyText = async (txt) => {
+    if (navigator.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(txt); return; } catch (e) { /* fallback below */ }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+  };
+
   const formatMdLight = (txt) => {
     const safe = esc(txt || '');
     return safe
@@ -27,7 +36,9 @@
     let messages = [];
     try { messages = JSON.parse(localStorage.getItem(chatKey) || '[]'); } catch (e) { messages = []; }
     const saveChat = () => {
-      try { localStorage.setItem(chatKey, JSON.stringify(messages.slice(-30))); } catch (e) { /* noop */ }
+      for (let keep = 30; keep >= 2; keep -= 6) {
+        try { localStorage.setItem(chatKey, JSON.stringify(messages.slice(-keep))); return; } catch (e) { /* retry smaller */ }
+      }
     };
 
     let autoDocResult = null;
@@ -44,6 +55,12 @@
           <button type="button" class="btn ghost" data-open-api>${I('cog')} API 설정</button>
           <button type="button" class="btn ghost" data-open-sns>${I('rocket')} SNS 연동 설정</button>
         </div>
+      </div>
+
+      <div class="alert alert-warn hidden" id="ai-setup-banner">
+        ${I('alert')}
+        <div style="flex:1"><b>Gemini API 연결이 필요합니다</b> — Google AI Studio 무료 API 키 또는 사내 프록시 URL을 1회만 등록하면 모든 기능을 바로 사용할 수 있습니다.</div>
+        <button type="button" class="btn sm primary" data-open-api-banner>${I('cog')} 지금 연결하기</button>
       </div>
 
       <div class="tabs mb-s" role="tablist">
@@ -129,15 +146,18 @@
     </div>`;
 
     const statusBadge = el.querySelector('[data-ai-status]');
+    const setupBanner = el.querySelector('#ai-setup-banner');
     const refreshStatus = () => {
       const st = WD.gemini?.getStatus?.();
       if (!st) return;
       statusBadge.textContent = st.configured ? `연동됨 · ${st.mode === 'proxy' ? '프록시' : st.model}` : 'API 키 미설정';
       statusBadge.className = `tag ${st.configured ? 'ok' : 'lock'}`;
+      setupBanner?.classList.toggle('hidden', !!st.configured);
     };
     refreshStatus();
 
     el.querySelector('[data-open-api]').addEventListener('click', () => WD.gemini.openSettingsModal(refreshStatus));
+    el.querySelector('[data-open-api-banner]')?.addEventListener('click', () => WD.gemini.openSettingsModal(refreshStatus));
     el.querySelector('[data-open-sns]').addEventListener('click', () => WD.gemini.openSnsSettingsModal());
 
     // 탭 전환
@@ -171,7 +191,7 @@
 
       logEl.querySelectorAll('[data-copy-msg]').forEach((b) => b.addEventListener('click', async () => {
         const msg = messages[+b.dataset.copyMsg];
-        await navigator.clipboard.writeText(msg.text);
+        await copyText(msg.text);
         WD.ui.toast('답변을 복사했습니다.');
       }));
       logEl.querySelectorAll('[data-save-msg]').forEach((b) => b.addEventListener('click', () => {
@@ -336,14 +356,14 @@
         </div>`;
 
         snsResEl.querySelector('[data-copy-ig]')?.addEventListener('click', async () => {
-          await navigator.clipboard.writeText(snsResEl.querySelector('#sns-ig-text').value);
+          await copyText(snsResEl.querySelector('#sns-ig-text').value);
           WD.ui.toast('인스타그램 본문·해시태그를 복사했습니다.');
         });
         snsResEl.querySelector('[data-copy-bl]')?.addEventListener('click', async () => {
           const tmp = document.createElement('div');
           tmp.innerHTML = bl.html || '';
           const plain = `${snsResEl.querySelector('#sns-bl-title').value}\n\n${tmp.innerText || tmp.textContent || ''}`;
-          await navigator.clipboard.writeText(plain);
+          await copyText(plain);
           WD.ui.toast('블로그 제목과 본문을 복사했습니다.');
         });
         snsResEl.querySelector('[data-save-bl]')?.addEventListener('click', () => {

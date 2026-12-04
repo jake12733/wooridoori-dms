@@ -95,7 +95,16 @@
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/i, '')
       .trim();
-    return JSON.parse(cleaned);
+    try {
+      return JSON.parse(cleaned);
+    } catch (e) {
+      const start = cleaned.indexOf('{');
+      const end = cleaned.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      }
+      throw new Error('AI 응답을 JSON 형식으로 해석하지 못했습니다. 다시 시도해 주세요.');
+    }
   }
 
   function formatApiError(status, detail) {
@@ -116,80 +125,85 @@
       throw new GeminiConfigError('Gemini API 키가 설정되지 않았습니다. [API 설정]에서 키를 입력해 주세요.');
     }
 
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), timeoutMs);
-    const activeModel = cfg.model;
+    const cleanKey = cfg.apiKey.replace(/^["'\s]+|["'\s]+$/g, '');
     const reqContents = Array.isArray(contents) && contents.length
       ? contents
       : [{ role: 'user', parts: [{ text: prompt }] }];
 
-    try {
-      let res;
-      if (cfg.mode === 'proxy') {
-        res = await fetch(cfg.proxyUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: ctl.signal,
-          body: JSON.stringify({
-            model: activeModel,
-            prompt,
-            contents: reqContents,
-            systemInstruction,
-            responseJson,
-            thinking,
-            task,
-            payload,
-          }),
-        });
-      } else {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`;
-        const generationConfig = {
-          temperature: thinking ? 0.5 : 0.3,
-          ...(responseJson ? { responseMimeType: 'application/json' } : {}),
-          ...(thinking ? { thinkingConfig: { includeThoughts: true } } : {}),
-        };
-        const body = {
-          contents: reqContents,
-          generationConfig,
-        };
-        if (systemInstruction) {
-          body.systemInstruction = { parts: [{ text: systemInstruction }] };
+    const tryOnce = async (modelId, useThinking) => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
+        let res;
+        if (cfg.mode === 'proxy') {
+          res = await fetch(cfg.proxyUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: ctl.signal,
+            body: JSON.stringify({
+              model: modelId,
+              prompt,
+              contents: reqContents,
+              systemInstruction,
+              responseJson,
+              thinking: useThinking,
+              task,
+              payload,
+            }),
+          });
+        } else {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+          const generationConfig = {
+            temperature: useThinking ? 0.5 : 0.3,
+            ...(responseJson ? { responseMimeType: 'application/json' } : {}),
+            ...(useThinking ? { thinkingConfig: { includeThoughts: true } } : {}),
+          };
+          const body = { contents: reqContents, generationConfig };
+          if (systemInstruction) body.systemInstruction = { parts: [{ text: systemInstruction }] };
+          res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey },
+            signal: ctl.signal,
+            body: JSON.stringify(body),
+          });
         }
-        res = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': cfg.apiKey,
-          },
-          signal: ctl.signal,
-          body: JSON.stringify(body),
-        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = data?.error?.message || data?.message || res.statusText;
+          const err = new Error(formatApiError(res.status, msg));
+          err.status = res.status;
+          throw err;
+        }
+
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        const thoughts = parts.filter((p) => p.thought && p.text).map((p) => p.text).join('\n').trim() || String(data?.thoughts || '').trim();
+        const text = parts.filter((p) => !p.thought).map((p) => p.text || '').join('') || data?.text || data?.result || '';
+        if (!text.trim()) throw new Error('Gemini API로부터 유효한 응답 텍스트를 받지 못했습니다.');
+
+        const parsed = responseJson ? parseJsonResponse(text) : text.trim();
+        return returnMeta ? { text: parsed, thoughts, model: modelId } : parsed;
+      } catch (err) {
+        if (err.name === 'AbortError') throw new Error('Gemini API 응답 시간이 초과되었습니다. 네트워크 상태를 확인해 주세요.');
+        if (err instanceof TypeError) throw new Error('네트워크 오류 또는 CORS 차단으로 Gemini API에 연결할 수 없습니다.');
+        throw err;
+      } finally {
+        clearTimeout(timer);
       }
+    };
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = data?.error?.message || data?.message || res.statusText;
-        throw new Error(formatApiError(res.status, msg));
-      }
-
-      const parts = data?.candidates?.[0]?.content?.parts || [];
-      const thoughts = parts.filter((p) => p.thought && p.text).map((p) => p.text).join('\n').trim() || String(data?.thoughts || '').trim();
-      const text =
-        parts.filter((p) => !p.thought).map((p) => p.text || '').join('') ||
-        data?.text ||
-        data?.result ||
-        '';
-      if (!text.trim()) throw new Error('Gemini API로부터 유효한 응답 텍스트를 받지 못했습니다.');
-
-      const parsed = responseJson ? parseJsonResponse(text) : text.trim();
-      return returnMeta ? { text: parsed, thoughts, model: activeModel } : parsed;
+    try {
+      return await tryOnce(cfg.model, thinking);
     } catch (err) {
-      if (err.name === 'AbortError') throw new Error('Gemini API 응답 시간이 초과되었습니다. 네트워크 상태를 확인해 주세요.');
-      if (err instanceof GeminiConfigError) throw err;
-      if (err instanceof TypeError) throw new Error('네트워크 오류 또는 CORS 차단으로 Gemini API에 연결할 수 없습니다.');
+      // 1) thinkingConfig 미지원 모델/400 시 thinking 끄고 재시도
+      if (thinking && err.status === 400) {
+        try { return await tryOnce(cfg.model, false); } catch (e2) { err = e2; }
+      }
+      // 2) 할당량(429) 또는 일시 오류(503) 시 경량 모델로 자동 폴백
+      if ((err.status === 429 || err.status === 503) && cfg.model !== 'gemini-3.5-flash-lite') {
+        return await tryOnce('gemini-3.5-flash-lite', false);
+      }
       throw err;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
