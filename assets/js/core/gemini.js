@@ -360,6 +360,8 @@ ${sourceText}
           </label>
         </div>
         <div class="row gap-s wrap mt-s">
+          <a class="btn sm ghost" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">${icon('link')} Gemini 키 바로 발급</a>
+          <a class="btn sm ghost" href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">${icon('rocket')} Cloudflare 프록시 열기</a>
           <button type="button" class="btn sm ghost" data-gtest>${icon('sparkles')} 연결 테스트</button>
           <button type="button" class="btn sm ghost t-danger" data-gclear>${icon('trash')} 저장된 키 삭제</button>
           <span class="tiny muted" data-gstat></span>
@@ -624,6 +626,8 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
           <input type="url" data-s-blog value="${esc(cfg.blogWebhookUrl)}" placeholder="https://hook.eu2.make.com/... 또는 https://your-server/publish">
         </label>
         <div class="row gap-s wrap mt-s">
+          <a class="btn sm ghost" href="https://www.make.com/en/register" target="_blank" rel="noopener noreferrer">${icon('link')} Make 웹훅 바로 만들기</a>
+          <a class="btn sm ghost" href="https://developers.facebook.com/apps/" target="_blank" rel="noopener noreferrer">${icon('link')} Meta(인스타) 앱 콘솔</a>
           <button type="button" class="btn sm ghost" data-s-test="instagram">${icon('send')} 인스타 웹훅 테스트</button>
           <button type="button" class="btn sm ghost" data-s-test="blog">${icon('send')} 블로그 웹훅 테스트</button>
           <span class="tiny muted" data-s-stat></span>
