@@ -14,8 +14,7 @@
   const CFG_KEY = 'wd_gemini_cfg';
   const DEFAULT_MODEL = 'gemini-4-hydrogen';
   const MODELS = [
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (기본 · 균형)' },
-    { id: 'gemini-4-argon', label: 'Gemini 4 Argon (추론 · 문서 작성)' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (기본 · 사고 모드 지원)' },
     { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (초고속 · 경량)' },
   ];
 
@@ -119,7 +118,7 @@
 
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
-    const activeModel = thinking && cfg.model === DEFAULT_MODEL ? 'gemini-4-argon' : cfg.model;
+    const activeModel = cfg.model;
     const reqContents = Array.isArray(contents) && contents.length
       ? contents
       : [{ role: 'user', parts: [{ text: prompt }] }];
@@ -319,7 +318,7 @@ ${sourceText}
           <label class="fld">
             <span>Gemini API 키</span>
             <div class="row gap-s">
-              <input type="password" data-gkey value="${esc(cfg.apiKey)}" placeholder="AIza... (Google AI Studio에서 발급)" autocomplete="off" style="flex:1">
+              <input type="password" data-gkey value="${esc(cfg.apiKey)}" placeholder="AIza... 또는 AQ.... (Google AI Studio 발급 키)" autocomplete="off" style="flex:1">
               <button type="button" class="btn sm ghost" data-gtoggle>표시</button>
             </div>
           </label>
