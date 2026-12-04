@@ -75,6 +75,11 @@
     { name: '우리두리 블로그', url: 'https://blog.naver.com/wooriduri1004', category: '홍보', color: '#03c75a' },
     { name: '우리두리 인스타그램', url: 'https://www.instagram.com/wooriduri.center/', category: '홍보', color: '#d6249f' },
   ];
+  const SYSTEM_LAUNCHERS = [
+    { name: '새 문서 · 항목 등록', url: '#action:register', category: '문서 · AI', color: '#2f7d62', icon: 'plus' },
+    { name: 'Gemini AI 설정', url: '#action:ai-settings', category: '문서 · AI', color: '#7a55c2', icon: 'sparkles' },
+    { name: '통합 문서함', url: '#/docs', category: '문서 · AI', color: '#3c6fb4', icon: 'folder' },
+  ];
   const norm = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
   const ensure = (db) => {
     let ch = false;
@@ -82,6 +87,10 @@
     if (!db.launcherDefaults1) { // 한 번만 추가 (나중에 지우면 다시 생기지 않음)
       DEFAULT_LAUNCHERS.slice().reverse().forEach((l) => { if (!db.launchers.some((x) => norm(x.url) === norm(l.url))) db.launchers.unshift({ id: WD.uid('l'), ...l }); });
       db.launcherDefaults1 = true; ch = true;
+    }
+    if (!db.launcherDefaults2) { // 문서 추가 · Gemini AI 바로가기 (1회 추가)
+      SYSTEM_LAUNCHERS.slice().reverse().forEach((l) => { if (!db.launchers.some((x) => norm(x.url) === norm(l.url))) db.launchers.unshift({ id: WD.uid('l'), ...l }); });
+      db.launcherDefaults2 = true; ch = true;
     }
     return ch;
   };

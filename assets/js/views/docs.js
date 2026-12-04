@@ -137,7 +137,11 @@
     const def = writable.some((f) => f.id === folderId) ? folderId : (writable.find((f) => f.id === 'c_ops') || writable[0]).id;
     const catOpts = writable.map((f) => `<option value="${f.id}" ${f.id === def ? 'selected' : ''}>${f.ceoOnly ? '🔒 ' : ''}${esc(f.name)}</option>`).join('');
     const tpls = WD.db.templates.filter((t) => t.kind !== 'hwp' || isCEO);
-    const m = WD.ui.modal({ title: '문서 등록', okText: '등록하기', size: 'md',
+    const today = WD.ymd();
+    const textToHtml = (txt) => String(txt || '').trim().split(/\n+/).map((p) => `<p>${esc(p)}</p>`).join('') || '<p></p>';
+    let aiState = { analysis: null, draftHtml: '' };
+
+    const m = WD.ui.modal({ title: '새 문서 · 항목 등록', okText: '등록하기', size: 'lg',
       body: `<div class="reg-choice">
           <button type="button" class="reg-opt active" data-mode="write">${I('pen')}<b>직접 작성</b><small>웹에서 바로 작성해요</small></button>
           <button type="button" class="reg-opt" data-mode="file">${I('upload')}<b>파일 올리기</b><small>한글·엑셀·워드·PDF·사진 등</small></button>
@@ -155,23 +159,58 @@
           <p class="tiny muted">엑셀·워드는 웹에서 바로 고칠 수 있게 변환돼요. 올린 원본은 대표만 내려받을 수 있습니다.</p>
         </div>
         <div class="grid2">
-          <label class="fld"><span>문서 제목</span><input data-title placeholder="예) 12월 활동 보고서"></label>
-          <label class="fld"><span>분류</span><select data-folder>${catOpts}</select></label>
+          <label class="fld"><span>문서명 / 제목 *</span><input data-title placeholder="예) 12월 방과후 프로그램 결과보고서"></label>
+          <label class="fld"><span>분류 / 사업 구분</span><select data-folder>${catOpts}</select></label>
+          <label class="fld"><span>작성일 / 기준일</span><input type="date" data-date value="${today}"></label>
+          <label class="fld"><span>상태</span><select data-status>
+            <option value="DRAFT">작성 중 (초안)</option>
+            <option value="PENDING">제출됨 (결재·검토 요청)</option>
+            ${isCEO ? '<option value="APPROVED">승인·잠금 (완료)</option>' : ''}
+          </select></label>
         </div>
-        ${isCEO ? `<label class="fld"><span>🔒 세부 항목 (선택 · 대표·관리자만 보임)</span><select data-sub><option value="">지정 안 함</option>${WD.SUB_ITEMS.map((s) => `<option ${s === subDef ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>` : ''}`,
+        <label class="fld"><span>메모 / 주요 내용</span><textarea rows="3" data-memo placeholder="핵심 내용이나 메모를 입력하면 문서 초기 내용으로 반영되고, Gemini AI로 요약·분류·초안을 자동 생성할 수 있습니다."></textarea></label>
+        <div class="grid2">
+          <label class="fld"><span>태그 (쉼표로 구분)</span><input data-tags placeholder="예) 방과후, 결과보고, 12월"></label>
+          <label class="fld"><span>첨부 / 참고 링크 (URL)</span><input type="url" data-ref-url placeholder="https://... (선택)"></label>
+        </div>
+        ${isCEO ? `<label class="fld"><span>🔒 세부 항목 (선택 · 대표·관리자만 보임)</span><select data-sub><option value="">지정 안 함</option>${WD.SUB_ITEMS.map((s) => `<option ${s === subDef ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>` : ''}
+        <div class="ai-box" data-ai-box>
+          <div class="ai-head">
+            <div class="row gap-s center">${I('sparkles')}<b>Gemini AI 도우미</b><span class="tag" data-ai-badge>확인 중</span></div>
+            <div class="row gap-s wrap">
+              <button type="button" class="btn sm ghost" data-ai-analyze>${I('sparkles')} AI 분석·추천</button>
+              <button type="button" class="btn sm ghost" data-ai-draft>${I('pen')} 초안 생성</button>
+              <button type="button" class="btn sm ghost" data-ai-cfg>${I('cog')} 설정</button>
+            </div>
+          </div>
+          <div class="ai-loading hidden" data-ai-load>${I('refresh', 'spin')} <span>Gemini가 문서 내용을 분석·생성하고 있습니다…</span></div>
+          <div class="alert alert-danger slim hidden" data-ai-err></div>
+          <div class="ai-res hidden" data-ai-res></div>
+        </div>`,
       onOk: async (w) => {
         const mode = w.querySelector('.reg-opt.active').dataset.mode;
         const fid = w.querySelector('[data-folder]').value;
+        const docDate = w.querySelector('[data-date]').value || today;
+        const status = w.querySelector('[data-status]').value || 'DRAFT';
+        const memo = w.querySelector('[data-memo]').value.trim();
+        const tags = WD.wf.parseTags(w.querySelector('[data-tags]').value);
+        const refUrl = w.querySelector('[data-ref-url]').value.trim();
+        const aiMeta = aiState.analysis ? { ...aiState.analysis, updatedAt: WD.now() } : null;
         let title = w.querySelector('[data-title]').value.trim();
         if (mode === 'write') {
           const tplId = w.querySelector('[data-tpl]')?.value;
           const t = WD.db.templates.find((x) => x.id === tplId);
           const kind = t ? t.kind : w.querySelector('input[name=kind]:checked').value;
           if (kind === 'hwp' && !isCEO) throw new Error('한글(HWP) 작성은 대표만 가능합니다.');
-          if (!title) title = t ? t.title : `새 ${kind === 'sheet' ? '표' : '문서'} ${WD.ymd()}`;
-          let content = t ? JSON.parse(JSON.stringify(t.content)) : (kind === 'sheet' ? [{ name: 'Sheet1' }] : kind === 'doc' ? '<p></p>' : { fileId: null });
+          if (!title) title = t ? t.title : `새 ${kind === 'sheet' ? '표' : '문서'} ${docDate}`;
+          let content;
+          if (t) content = JSON.parse(JSON.stringify(t.content));
+          else if (kind === 'sheet') content = [{ name: 'Sheet1' }];
+          else if (kind === 'doc') content = aiState.draftHtml || textToHtml(memo);
+          else content = { fileId: null };
           if (kind === 'hwp' && !content) content = { fileId: null };
-          const d = WD.wf.createDoc({ title, kind, folderId: fid, content, note: t ? `양식 '${t.title}'에서 작성` : '직접 작성', sub: w.querySelector('[data-sub]')?.value || '' });
+          const d = WD.wf.createDoc({ title, kind, folderId: fid, content, note: t ? `양식 '${t.title}'에서 작성` : (aiState.draftHtml ? 'Gemini AI 초안으로 작성' : '직접 작성'), status, sub: w.querySelector('[data-sub]')?.value || '', docDate, memo, tags, refUrl, aiMeta });
+          WD.ui.toast('새 항목을 등록했습니다.');
           WD.app.go(`#/doc/${d.id}`); return;
         }
         const f = w.querySelector('[data-file]').files[0]; if (!f) throw new Error('올릴 파일을 선택하세요.');
@@ -182,16 +221,116 @@
         if (['xlsx', 'xls', 'csv', 'ods'].includes(ext)) { kind = 'sheet'; content = await WD.editors.sheet.importFile(f); }
         else if (ext === 'docx') { kind = 'doc'; content = await WD.editors.doc.importDocx(f); }
         else if (['hwp', 'hwpx', 'hml'].includes(ext)) { kind = 'hwp'; }
-        const d = WD.wf.createDoc({ title, kind, folderId: fid, content, note: `파일 올리기: ${f.name}`, sub: w.querySelector('[data-sub]')?.value || '' });
+        const d = WD.wf.createDoc({ title, kind, folderId: fid, content, note: `파일 올리기: ${f.name}`, status, sub: w.querySelector('[data-sub]')?.value || '', docDate, memo, tags, refUrl, aiMeta });
         WD.tx((db) => { const x = db.documents.find((y) => y.id === d.id); x.sourceFileId = fileId; WD.audit('DOC_UPLOAD', { type: 'document', id: d.id, name: title }, `${f.name} (${WD.ui.fileSize(f.size)}) → ${WD.folderPath(fid)}`); });
         WD.ui.toast('등록했습니다.');
         WD.app.go(`#/doc/${d.id}`);
       } });
-    m.el.querySelectorAll('.reg-opt').forEach((b) => b.addEventListener('click', () => {
-      m.el.querySelectorAll('.reg-opt').forEach((x) => x.classList.toggle('active', x === b));
-      m.el.querySelectorAll('[data-pane]').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== b.dataset.mode));
+
+    const w = m.el;
+    w.querySelectorAll('.reg-opt').forEach((b) => b.addEventListener('click', () => {
+      w.querySelectorAll('.reg-opt').forEach((x) => x.classList.toggle('active', x === b));
+      w.querySelectorAll('[data-pane]').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== b.dataset.mode));
     }));
-    m.el.querySelector('[data-tpl]')?.addEventListener('change', (e) => { const k = e.target.selectedOptions[0]?.dataset.kind; if (k) { const r = m.el.querySelector(`input[name=kind][value=${k}]`); if (r) r.checked = true; } });
+    w.querySelector('[data-tpl]')?.addEventListener('change', (e) => { const k = e.target.selectedOptions[0]?.dataset.kind; if (k) { const r = w.querySelector(`input[name=kind][value=${k}]`); if (r) r.checked = true; } });
+
+    // Gemini AI 도우미 바인딩
+    const badgeEl = w.querySelector('[data-ai-badge]');
+    const loadEl = w.querySelector('[data-ai-load]');
+    const errEl = w.querySelector('[data-ai-err]');
+    const resEl = w.querySelector('[data-ai-res]');
+    const btnAnalyze = w.querySelector('[data-ai-analyze]');
+    const btnDraft = w.querySelector('[data-ai-draft]');
+
+    const refreshAiBadge = () => {
+      const st = WD.gemini?.getStatus?.();
+      if (!st) return;
+      badgeEl.textContent = st.configured ? `${st.mode === 'proxy' ? '프록시' : st.model}` : '키 미설정';
+      badgeEl.className = `tag ${st.configured ? 'ok' : 'lock'}`;
+    };
+    refreshAiBadge();
+
+    const setLoading = (on) => {
+      loadEl.classList.toggle('hidden', !on);
+      btnAnalyze.disabled = on;
+      btnDraft.disabled = on;
+    };
+    const showAiErr = (err) => {
+      errEl.classList.remove('hidden');
+      errEl.innerHTML = `${I('alert')}<span>${esc(err.message)}</span>${err.isConfigError ? ` <button type="button" class="btn sm ghost" data-open-cfg>AI 설정 열기</button>` : ''}`;
+      errEl.querySelector('[data-open-cfg]')?.addEventListener('click', () => WD.gemini.openSettingsModal(refreshAiBadge));
+    };
+    const renderAiResult = () => {
+      const a = aiState.analysis;
+      const dHtml = aiState.draftHtml;
+      if (!a && !dHtml) { resEl.classList.add('hidden'); return; }
+      resEl.classList.remove('hidden');
+      resEl.innerHTML = `
+        ${a ? `<div class="ai-row"><div><b>추천 분류:</b> ${esc(a.recommendedFolderName)} <small class="muted">(${esc(a.recommendedFolderReason)})</small></div><button type="button" class="btn sm ghost" data-apply-cat>분류 적용</button></div>
+        <div class="ai-row"><div><b>요약 · 정리된 메모:</b><p class="tiny mt-xs">${esc(a.organizedMemo || a.summary)}</p></div><button type="button" class="btn sm ghost" data-apply-memo>메모 적용</button></div>
+        <div class="ai-row"><div><b>추출 키워드:</b> ${a.keywords.map((k) => `<span class="tag">#${esc(k)}</span>`).join(' ')}</div><button type="button" class="btn sm ghost" data-apply-tags>태그 적용</button></div>` : ''}
+        ${dHtml ? `<div class="ai-row"><div><b>생성된 문서 초안:</b><div class="ai-draft-preview">${dHtml}</div></div><span class="tag ok">등록 시 본문 자동 반영</span></div>` : ''}
+        ${a ? `<div class="row gap-s mt-s"><button type="button" class="btn sm primary" data-apply-all>${I('check')} 추천 결과 한 번에 적용</button></div>` : ''}`;
+
+      resEl.querySelector('[data-apply-cat]')?.addEventListener('click', () => {
+        const sel = w.querySelector('[data-folder]');
+        if ([...sel.options].some((o) => o.value === a.recommendedFolderId)) { sel.value = a.recommendedFolderId; WD.ui.toast(`분류를 '${a.recommendedFolderName}'(으)로 적용했습니다.`); }
+        else WD.ui.toast('현재 권한으로 해당 분류를 선택할 수 없습니다.', 'warn');
+      });
+      resEl.querySelector('[data-apply-memo]')?.addEventListener('click', () => {
+        w.querySelector('[data-memo]').value = a.organizedMemo || a.summary;
+        WD.ui.toast('메모 필드에 적용했습니다.');
+      });
+      resEl.querySelector('[data-apply-tags]')?.addEventListener('click', () => {
+        const cur = WD.wf.parseTags(w.querySelector('[data-tags]').value);
+        w.querySelector('[data-tags]').value = [...new Set([...cur, ...a.keywords])].join(', ');
+        WD.ui.toast('태그 필드에 적용했습니다.');
+      });
+      resEl.querySelector('[data-apply-all]')?.addEventListener('click', () => {
+        const sel = w.querySelector('[data-folder]');
+        if ([...sel.options].some((o) => o.value === a.recommendedFolderId)) sel.value = a.recommendedFolderId;
+        w.querySelector('[data-memo]').value = a.organizedMemo || a.summary;
+        const cur = WD.wf.parseTags(w.querySelector('[data-tags]').value);
+        w.querySelector('[data-tags]').value = [...new Set([...cur, ...a.keywords])].join(', ');
+        WD.ui.toast('분류·메모·태그를 모두 적용했습니다.');
+      });
+    };
+
+    w.querySelector('[data-ai-cfg]').addEventListener('click', () => WD.gemini.openSettingsModal(refreshAiBadge));
+    btnAnalyze.addEventListener('click', async () => {
+      errEl.classList.add('hidden');
+      setLoading(true);
+      try {
+        aiState.analysis = await WD.gemini.analyzeDocument({
+          title: w.querySelector('[data-title]').value.trim(),
+          memo: w.querySelector('[data-memo]').value.trim(),
+          docDate: w.querySelector('[data-date]').value,
+          refUrl: w.querySelector('[data-ref-url]').value.trim(),
+          folders: writable,
+        });
+        renderAiResult();
+      } catch (err) { showAiErr(err); }
+      finally { setLoading(false); }
+    });
+    btnDraft.addEventListener('click', async () => {
+      errEl.classList.add('hidden');
+      setLoading(true);
+      try {
+        const sel = w.querySelector('[data-folder]');
+        const catName = sel.selectedOptions[0]?.textContent || '';
+        aiState.draftHtml = await WD.gemini.generateDraft({
+          title: w.querySelector('[data-title]').value.trim(),
+          memo: w.querySelector('[data-memo]').value.trim(),
+          categoryName: catName,
+          docDate: w.querySelector('[data-date]').value,
+          kind: 'doc',
+        });
+        renderAiResult();
+        WD.ui.toast('문서 초안을 생성했습니다. 등록 시 본문에 자동 반영됩니다.');
+      } catch (err) { showAiErr(err); }
+      finally { setLoading(false); }
+    });
+
     return m;
   }
   WD.registerFlow = registerFlow;
@@ -230,7 +369,8 @@
       <div class="page-head simple"><div><h1>${sub ? `🔒 대표 전용 › ${esc(sub)}` : cur ? `${cur.ceoOnly ? '🔒 ' : ''}${esc(cur.name)}` : '통합 문서함'}</h1>
         <p class="muted">${cur?.ceoOnly ? '대표만 볼 수 있는 보안 폴더입니다. 모든 문서가 웹 열람전용으로 보호됩니다.' : '문서를 고르면 바로 열려요. 새 문서는 오른쪽 [+ 문서 등록]을 누르세요.'}</p></div>
         <div class="row gap-s wrap">
-          <div class="search-box">${I('search')}<input id="doc-q" placeholder="문서 이름으로 찾기" value="${esc(query.q || '')}"></div>
+          <div class="search-box">${I('search')}<input id="doc-q" placeholder="문서명 · 태그 · 메모로 찾기" value="${esc(query.q || '')}"></div>
+          <button class="btn ghost" data-ai-settings title="Gemini API 키 · 프록시 설정">${I('sparkles')} AI 설정</button>
           ${canWriteHere ? `<button class="btn primary lg" data-register>${I('plus')} 문서 등록</button>` : ''}
         </div>
       </div>
@@ -249,23 +389,29 @@
             ${WD.SUB_ITEMS.map((s) => `<a class="sub-item ${sub === s ? 'active' : ''}" href="#/docs/c_ceo?sub=${encodeURIComponent(s)}"><span>${esc(s)}</span><em>${docs.filter((d) => d.sub === s).length}</em></a>`).join('')}</details>` : ''}`).join('')}
         </aside>
         <section class="card flush">
-          <table class="tbl docs-tbl simple"><thead><tr><th>문서명</th><th>분류</th><th>상태</th><th>작성자 · 수정일</th><th class="r">작업</th></tr></thead>
-          <tbody id="doc-rows">${list.map((d) => `<tr data-title="${esc(d.title.toLowerCase())}">
-            <td class="click" data-href="#/doc/${d.id}"><div class="doc-name">${WD.ui.kindIcon(d.kind)}<span><b>${esc(d.title)}</b>${WD.sec.dlpBadge(d)}</span></div></td>
+          <table class="tbl docs-tbl simple"><thead><tr><th>문서명 · 태그 · 메모</th><th>분류</th><th>상태</th><th>기준일 · 작성자</th><th class="r">작업</th></tr></thead>
+          <tbody id="doc-rows">${list.map((d) => {
+            const tagsHtml = (d.tags || []).slice(0, 4).map((t) => `<span class="tag-chip">#${esc(t)}</span>`).join('');
+            const searchHay = `${d.title} ${(d.tags || []).join(' ')} ${d.memo || ''} ${WD.folderPath(d.folderId)}`.toLowerCase();
+            const docDate = d.docDate || WD.ymd(new Date(d.createdAt));
+            return `<tr data-search="${esc(searchHay)}">
+            <td class="click" data-href="#/doc/${d.id}"><div class="doc-name">${WD.ui.kindIcon(d.kind)}<span><b>${esc(d.title)}</b>${WD.sec.dlpBadge(d)}${d.refUrl ? ` <span class="tag" title="참고 링크 있음">${I('link', 'xs')}</span>` : ''}${d.memo ? `<small class="doc-memo-snip">${esc(d.memo.slice(0, 70))}${d.memo.length > 70 ? '…' : ''}</small>` : ''}${tagsHtml ? `<div class="tag-list">${tagsHtml}</div>` : ''}</span></div></td>
             <td>${catBadge(d.folderId)}</td>
             <td>${WD.ui.status(d.status)}</td>
-            <td class="nowrap"><b class="who">${esc(WD.userName(d.ownerId))}</b><small class="muted">${WD.fmtDT(d.updatedAt)}</small></td>
-            <td class="r nowrap"><a class="btn sm ghost" href="#/doc/${d.id}">${I(WD.sec.canEdit(d, u) ? 'pen' : 'eye')} ${WD.sec.canEdit(d, u) ? '열기·수정' : '열람'}</a>${canExport ? ` <button class="btn sm ghost icon-only" data-export="${d.id}" title="다운로드·PDF/엑셀 내보내기 (대표 전용)">${I('download')}</button>` : ''}</td></tr>`).join('')}</tbody></table>
+            <td class="nowrap"><b class="who">${esc(docDate)}</b><small class="muted">${esc(WD.userName(d.ownerId))} · ${WD.fmtDT(d.updatedAt)}</small></td>
+            <td class="r nowrap"><a class="btn sm ghost" href="#/doc/${d.id}">${I(WD.sec.canEdit(d, u) ? 'pen' : 'eye')} ${WD.sec.canEdit(d, u) ? '열기·수정' : '열람'}</a>${canExport ? ` <button class="btn sm ghost icon-only" data-export="${d.id}" title="다운로드·PDF/엑셀 내보내기 (대표 전용)">${I('download')}</button>` : ''}</td></tr>`;
+          }).join('')}</tbody></table>
           ${list.length ? '' : WD.ui.empty(filter === 'all' ? '아직 문서가 없습니다. [+ 문서 등록]으로 첫 문서를 만들어 보세요.' : '해당하는 문서가 없습니다.', 'folder')}
         </section>
       </div></div>`;
     el.querySelectorAll('[data-href]').forEach((r) => r.addEventListener('click', () => (location.hash = r.dataset.href)));
     WD.bindNotices(el, { ...u, role: 'staff' });
     if (query.notice) WD.openNoticeById(query.notice, { ...u, role: 'staff' });
+    el.querySelector('[data-ai-settings]')?.addEventListener('click', () => WD.gemini.openSettingsModal());
     el.querySelector('[data-register]')?.addEventListener('click', () => registerFlow(u, sub ? 'c_ceo' : cur?.id, sub));
     el.querySelectorAll('[data-export]').forEach((b) => b.addEventListener('click', () => exportMenu(WD.doc(b.dataset.export))));
     const q = el.querySelector('#doc-q');
-    const doFilter = () => { const v = q.value.trim().toLowerCase(); el.querySelectorAll('#doc-rows tr').forEach((tr) => { tr.style.display = !v || tr.dataset.title.includes(v) ? '' : 'none'; }); };
+    const doFilter = () => { const v = q.value.trim().toLowerCase(); el.querySelectorAll('#doc-rows tr').forEach((tr) => { tr.style.display = !v || tr.dataset.search.includes(v) ? '' : 'none'; }); };
     q.addEventListener('input', doFilter); doFilter();
   };
 
@@ -363,12 +509,36 @@
           <section class="editor-area protected ${editable ? '' : 'readonly'}" id="editor-area"><div class="editor-host" id="editor-host"><div class="loading">${I('refresh', 'spin')} 편집기 불러오는 중…</div></div></section>
         </div>
         <aside class="doc-side card">
-          <div class="tabs" role="tablist"><button class="tab active" data-tab="info">정보</button><button class="tab" data-tab="ver">버전 ${d.version}</button><button class="tab" data-tab="tl">이력</button></div>
+          <div class="tabs" role="tablist"><button class="tab active" data-tab="info">정보</button><button class="tab" data-tab="ai">${I('sparkles', 'xs')} AI</button><button class="tab" data-tab="ver">버전 ${d.version}</button><button class="tab" data-tab="tl">이력</button></div>
           <div class="tab-pane" data-pane="info">
-            <dl class="kv"><dt>분류</dt><dd>${esc(WD.folderPath(d.folderId))}</dd>${WD.isTop(u) && d.sub ? `<dt>세부 항목</dt><dd>🔒 ${esc(d.sub)}</dd>` : ''}<dt>형식</dt><dd>${WD.ui.KIND_LABEL[d.kind]}</dd><dt>작성자</dt><dd>${esc(WD.userName(d.ownerId))}</dd>
+            <dl class="kv"><dt>분류</dt><dd>${esc(WD.folderPath(d.folderId))}</dd>${WD.isTop(u) && d.sub ? `<dt>세부 항목</dt><dd>🔒 ${esc(d.sub)}</dd>` : ''}<dt>형식</dt><dd>${WD.ui.KIND_LABEL[d.kind]}</dd><dt>기준일</dt><dd>${esc(d.docDate || WD.ymd(new Date(d.createdAt)))}</dd><dt>작성자</dt><dd>${esc(WD.userName(d.ownerId))}</dd>
             ${d.assigneeId ? `<dt>담당(요청)</dt><dd>${esc(WD.userName(d.assigneeId))}</dd>` : ''}<dt>생성</dt><dd>${WD.fmtDT(d.createdAt)}</dd><dt>최종 수정</dt><dd>${WD.fmtDT(d.updatedAt)}</dd>
             ${d.locked ? `<dt>승인·잠금</dt><dd>${WD.fmtDT(d.lockedAt)}</dd>` : ''}<dt>공유 대상</dt><dd>${(d.recipients || []).map((r) => esc(WD.userName(r))).join(', ') || '-'}</dd>
+            <dt>태그</dt><dd>${(d.tags || []).length ? d.tags.map((t) => `<span class="tag-chip">#${esc(t)}</span>`).join(' ') : '-'}</dd>
+            <dt>참고 링크</dt><dd>${d.refUrl ? `<a href="${esc(d.refUrl)}" target="_blank" rel="noopener noreferrer">${I('link', 'xs')} 링크 열기</a>` : '-'}</dd>
+            ${d.memo ? `<dt>메모</dt><dd class="pre">${esc(d.memo)}</dd>` : ''}
             ${d.legalHold || WD.folder(d.folderId)?.legal ? '<dt>보관</dt><dd><span class="tag">법정 보관 대상</span></dd>' : ''}</dl>
+            ${editable ? `<details class="meta-edit mt-s"><summary>기준일 · 태그 · 메모 수정</summary>
+              <div class="mt-s">
+                <label class="fld"><span>기준일</span><input type="date" data-m-date value="${esc(d.docDate || WD.ymd(new Date(d.createdAt)))}"></label>
+                <label class="fld"><span>태그 (쉼표 구분)</span><input data-m-tags value="${esc((d.tags || []).join(', '))}" placeholder="예) 방과후, 정산"></label>
+                <label class="fld"><span>참고 링크 (URL)</span><input type="url" data-m-url value="${esc(d.refUrl || '')}" placeholder="https://..."></label>
+                <label class="fld"><span>메모 / 요약</span><textarea rows="3" data-m-memo>${esc(d.memo || '')}</textarea></label>
+                <button type="button" class="btn sm primary block" data-m-save>${I('save')} 정보 저장</button>
+              </div></details>` : ''}
+          </div>
+          <div class="tab-pane hidden" data-pane="ai" data-doc-ai>
+            <div class="row gap-s wrap mb-s" style="justify-content:space-between">
+              <span class="tag" data-vai-badge>AI 상태</span>
+              <button type="button" class="btn sm ghost" data-vai-cfg>${I('cog')} AI 설정</button>
+            </div>
+            <div class="row gap-s wrap mb-s">
+              <button type="button" class="btn sm primary" data-vai-analyze>${I('sparkles')} 요약·키워드·분류</button>
+              <button type="button" class="btn sm ghost" data-vai-draft>${I('pen')} 초안 정리</button>
+            </div>
+            <div class="ai-loading hidden" data-vai-load>${I('refresh', 'spin')} <span>Gemini가 문서를 분석 중입니다…</span></div>
+            <div class="alert alert-danger slim hidden" data-vai-err></div>
+            <div class="ai-res ${d.aiMeta ? '' : 'hidden'}" data-vai-res></div>
           </div>
           <div class="tab-pane hidden" data-pane="ver"><ul class="ver-list">${WD.versions(d.id).reverse().map((x) => `<li><div><b>v${x.version}</b> ${x.version === d.version ? '<span class="tag ok">현재</span>' : ''}<small>${esc(WD.userName(x.authorId))} · ${WD.fmtDT(x.at)}</small><small>${esc(x.note || '')}</small></div>${x.version !== d.version && d.kind !== 'hwp' && d.kind !== 'file' ? `<button class="btn sm ghost" data-ver="${x.version}">${editable ? '불러오기' : '보기'}</button>` : ''}</li>`).join('')}</ul></div>
           <div class="tab-pane hidden" data-pane="tl">${timelineHTML(d)}</div>
@@ -525,6 +695,107 @@
         WD.sec.watermark(m.el.querySelector('#vp'));
       }
     }));
+
+    // 메타데이터(기준일·태그·참고링크·메모) 저장
+    el.querySelector('[data-m-save]')?.addEventListener('click', () => {
+      try {
+        WD.wf.updateDocMeta(d.id, {
+          docDate: el.querySelector('[data-m-date]').value,
+          tags: el.querySelector('[data-m-tags]').value,
+          refUrl: el.querySelector('[data-m-url]').value,
+          memo: el.querySelector('[data-m-memo]').value,
+        });
+        WD.ui.toast('문서 정보를 저장했습니다.');
+        WD.app.refresh();
+      } catch (err) { WD.ui.toast(err.message, 'error'); }
+    });
+
+    // 상세 화면 AI 도우미 바인딩
+    const aiPane = el.querySelector('[data-doc-ai]');
+    if (aiPane && WD.gemini) {
+      const badgeEl = aiPane.querySelector('[data-vai-badge]');
+      const loadEl = aiPane.querySelector('[data-vai-load]');
+      const errEl = aiPane.querySelector('[data-vai-err]');
+      const resEl = aiPane.querySelector('[data-vai-res]');
+      const btnA = aiPane.querySelector('[data-vai-analyze]');
+      const btnD = aiPane.querySelector('[data-vai-draft]');
+      let curAnalysis = d.aiMeta || null;
+      let curDraft = '';
+
+      const refreshBadge = () => {
+        const st = WD.gemini.getStatus();
+        badgeEl.textContent = st.configured ? (st.mode === 'proxy' ? '프록시 연동' : st.model) : 'API 키 미설정';
+        badgeEl.className = `tag ${st.configured ? 'ok' : 'lock'}`;
+      };
+      refreshBadge();
+
+      const setBusy = (on) => { loadEl.classList.toggle('hidden', !on); btnA.disabled = on; btnD.disabled = on; };
+      const showErr = (err) => {
+        errEl.classList.remove('hidden');
+        errEl.innerHTML = `${I('alert')}<span>${esc(err.message)}</span>${err.isConfigError ? ' <button type="button" class="btn sm ghost" data-vai-open-cfg>설정</button>' : ''}`;
+        errEl.querySelector('[data-vai-open-cfg]')?.addEventListener('click', () => WD.gemini.openSettingsModal(refreshBadge));
+      };
+      const renderAi = () => {
+        if (!curAnalysis && !curDraft) { resEl.classList.add('hidden'); return; }
+        resEl.classList.remove('hidden');
+        resEl.innerHTML = `
+          ${curAnalysis ? `<div class="ai-row"><div><b>요약:</b><p class="tiny mt-xs">${esc(curAnalysis.summary || curAnalysis.organizedMemo)}</p></div>${editable ? '<button type="button" class="btn sm ghost" data-apply-memo>메모 적용</button>' : ''}</div>
+          <div class="ai-row"><div><b>키워드:</b> ${(curAnalysis.keywords || []).map((k) => `<span class="tag-chip">#${esc(k)}</span>`).join(' ')}</div>${editable ? '<button type="button" class="btn sm ghost" data-apply-tags>태그 적용</button>' : ''}</div>
+          <div class="ai-row"><div><b>추천 분류:</b> ${esc(curAnalysis.recommendedFolderName)} <small class="muted">(${esc(curAnalysis.recommendedFolderReason)})</small></div>${editable ? '<button type="button" class="btn sm ghost" data-apply-cat>분류 이동</button>' : ''}</div>` : ''}
+          ${curDraft ? `<div class="ai-row"><div><b>생성된 초안:</b><div class="ai-draft-preview">${d.kind === 'doc' ? curDraft : `<pre class="tiny pre">${esc(curDraft)}</pre>`}</div></div>${editable && d.kind === 'doc' && ed ? '<button type="button" class="btn sm primary" data-apply-draft>본문에 적용</button>' : editable ? '<button type="button" class="btn sm primary" data-apply-draft-memo>메모에 적용</button>' : ''}</div>` : ''}`;
+
+        resEl.querySelector('[data-apply-memo]')?.addEventListener('click', () => {
+          WD.wf.updateDocMeta(d.id, { memo: curAnalysis.organizedMemo || curAnalysis.summary, aiMeta: { ...curAnalysis, updatedAt: WD.now() } });
+          WD.ui.toast('요약을 문서 메모에 적용했습니다.'); WD.app.refresh();
+        });
+        resEl.querySelector('[data-apply-tags]')?.addEventListener('click', () => {
+          const merged = [...new Set([...(d.tags || []), ...(curAnalysis.keywords || [])])];
+          WD.wf.updateDocMeta(d.id, { tags: merged, aiMeta: { ...curAnalysis, updatedAt: WD.now() } });
+          WD.ui.toast('키워드를 태그에 적용했습니다.'); WD.app.refresh();
+        });
+        resEl.querySelector('[data-apply-cat]')?.addEventListener('click', () => {
+          const targetF = WD.folder(curAnalysis.recommendedFolderId);
+          if (!targetF || WD.sec.folderAccess(targetF, u) !== 'edit') { WD.ui.toast('해당 분류로 이동할 권한이 없습니다.', 'warn'); return; }
+          WD.wf.updateDocMeta(d.id, { folderId: targetF.id, aiMeta: { ...curAnalysis, updatedAt: WD.now() } });
+          WD.ui.toast(`'${targetF.name}' 분류로 이동했습니다.`); WD.app.refresh();
+        });
+        resEl.querySelector('[data-apply-draft]')?.addEventListener('click', () => {
+          if (ed?.setHTML) { ed.setHTML(curDraft); onChange(); WD.ui.toast('초안을 편집기에 적용했습니다. [저장]을 눌러 확정하세요.'); }
+        });
+        resEl.querySelector('[data-apply-draft-memo]')?.addEventListener('click', () => {
+          WD.wf.updateDocMeta(d.id, { memo: curDraft });
+          WD.ui.toast('초안을 메모에 적용했습니다.'); WD.app.refresh();
+        });
+      };
+      renderAi();
+
+      aiPane.querySelector('[data-vai-cfg]').addEventListener('click', () => WD.gemini.openSettingsModal(refreshBadge));
+      btnA.addEventListener('click', async () => {
+        errEl.classList.add('hidden'); setBusy(true);
+        try {
+          const liveContent = d.kind === 'doc' && ed ? ed.getHTML() : d.kind === 'sheet' && ed ? ed.getData() : v.content;
+          const writable = WD.db.folders.filter((f) => WD.sec.folderAccess(f, u) === 'edit');
+          curAnalysis = await WD.gemini.analyzeDocument({ title: el.querySelector('#doc-title')?.value || d.title, content: liveContent, memo: d.memo, docDate: d.docDate, refUrl: d.refUrl, folders: writable });
+          if (editable) WD.wf.updateDocMeta(d.id, { aiMeta: { ...curAnalysis, updatedAt: WD.now() } });
+          renderAi();
+        } catch (err) { showErr(err); }
+        finally { setBusy(false); }
+      });
+      btnD.addEventListener('click', async () => {
+        errEl.classList.add('hidden'); setBusy(true);
+        try {
+          curDraft = await WD.gemini.generateDraft({
+            title: el.querySelector('#doc-title')?.value || d.title,
+            memo: d.memo || (curAnalysis?.summary || ''),
+            categoryName: WD.folderPath(d.folderId),
+            docDate: d.docDate,
+            kind: d.kind,
+          });
+          renderAi();
+        } catch (err) { showErr(err); }
+        finally { setBusy(false); }
+      });
+    }
   };
 
   /* =====================================================================

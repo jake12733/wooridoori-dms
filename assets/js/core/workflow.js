@@ -69,15 +69,56 @@
       });
     },
 
-    createDoc({ title, kind, folderId, content, note = '최초 작성', status = 'DRAFT', sub = '' }) {
+    parseTags(input) {
+      if (Array.isArray(input)) return [...new Set(input.map((t) => String(t || '').replace(/^#/, '').trim()).filter(Boolean))];
+      return [...new Set(String(input || '').split(/[,\n]+/).map((t) => t.replace(/^#/, '').trim()).filter(Boolean))];
+    },
+
+    createDoc({ title, kind, folderId, content, note = '최초 작성', status = 'DRAFT', sub = '', docDate = '', memo = '', tags = [], refUrl = '', aiMeta = null }) {
       WD.blockPreview();
       const u = WD.auth.current(); if (!u) throw new Error('로그인 필요');
       const f = WD.folder(folderId);
+      const allowedStatus = ['DRAFT', 'PENDING', ...(WD.isTop(u) ? ['APPROVED'] : [])];
+      const finalStatus = allowedStatus.includes(status) ? status : 'DRAFT';
+      const cleanTags = wf.parseTags(tags);
+      const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(String(docDate || '').trim()) ? String(docDate).trim() : WD.ymd();
       return WD.tx((db) => {
-        const d = { id: WD.uid('doc'), title, kind, folderId, ownerId: u.id, status, version: 1, locked: false, recipients: [], assigneeId: null, legalHold: !!f?.legal, sub: sub || '', createdAt: WD.now(), updatedAt: WD.now() };
+        const now = WD.now();
+        const d = {
+          id: WD.uid('doc'), title, kind, folderId, ownerId: u.id, status: finalStatus,
+          version: 1, locked: finalStatus === 'APPROVED',
+          ...(finalStatus === 'APPROVED' ? { lockedAt: now, approvedBy: u.id } : {}),
+          recipients: [], assigneeId: null, legalHold: !!f?.legal, sub: sub || '',
+          docDate: cleanDate, memo: String(memo || '').trim(), tags: cleanTags, refUrl: String(refUrl || '').trim(),
+          aiMeta: aiMeta || null,
+          createdAt: now, updatedAt: now,
+        };
         db.documents.push(d);
-        db.versions.push({ id: WD.uid('ver'), docId: d.id, version: 1, authorId: u.id, at: WD.now(), note, content });
-        WD.audit('DOC_CREATE', { type: 'document', id: d.id, name: title }, `${WD.folderPath(folderId)} · ${kind}`);
+        db.versions.push({ id: WD.uid('ver'), docId: d.id, version: 1, authorId: u.id, at: now, note, content });
+        if (finalStatus === 'PENDING') {
+          db.wfEvents.push({ id: WD.uid('wf'), docId: d.id, from: 'DRAFT', to: 'PENDING', actorId: u.id, reason: '등록 시 제출', at: now, version: 1 });
+        }
+        WD.audit('DOC_CREATE', { type: 'document', id: d.id, name: title }, `${WD.folderPath(folderId)} · ${kind} · ${finalStatus}`);
+        return d;
+      });
+    },
+
+    updateDocMeta(docId, patch = {}) {
+      WD.blockPreview();
+      const u = WD.auth.current(); if (!u) throw new Error('로그인 필요');
+      return WD.tx((db) => {
+        const d = db.documents.find((x) => x.id === docId);
+        if (!d) throw new Error('문서 없음');
+        if (!WD.sec.canEdit(d, u)) throw new Error(d.locked ? '승인·잠금된 문서는 수정할 수 없습니다.' : '편집 권한이 없습니다.');
+        if (patch.title !== undefined && String(patch.title).trim()) d.title = String(patch.title).trim();
+        if (patch.folderId !== undefined && WD.folder(patch.folderId)) d.folderId = patch.folderId;
+        if (patch.docDate !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(String(patch.docDate).trim())) d.docDate = String(patch.docDate).trim();
+        if (patch.memo !== undefined) d.memo = String(patch.memo || '').trim();
+        if (patch.tags !== undefined) d.tags = wf.parseTags(patch.tags);
+        if (patch.refUrl !== undefined) d.refUrl = String(patch.refUrl || '').trim();
+        if (patch.aiMeta !== undefined) d.aiMeta = patch.aiMeta;
+        d.updatedAt = WD.now();
+        WD.audit('DOC_EDIT', { type: 'document', id: d.id, name: d.title }, '문서 메타데이터(기준일·태그·메모·링크) 수정');
         return d;
       });
     },

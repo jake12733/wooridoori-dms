@@ -32,13 +32,31 @@
     return null;
   };
   WD.launcherIcon = (l) => {
+    if (l.icon || String(l.url || '').startsWith('#')) {
+      const ic = l.icon || (String(l.url).includes('ai-settings') ? 'sparkles' : String(l.url).includes('register') ? 'plus' : 'folder');
+      return `<span class="launch-ico sys" style="background:${esc(l.color || '#2f7d62')};color:#fff">${I(ic)}</span>`;
+    }
     const b = brandOf(l.url);
     if (b) return `<span class="launch-ico brand">${BRAND_ICONS[b]}</span>`;
     let host = ''; try { host = new URL(l.url).hostname; } catch (e) { /* noop */ }
     const letter = esc((l.name || '?').slice(0, 1));
     return host ? `<span class="launch-ico fav" style="background:${esc(l.color || '#2f7d62')}"><img src="https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64" alt="" loading="lazy" onerror="this.remove()"><i>${letter}</i></span>` : `<span class="launch-ico" style="background:${esc(l.color || '#2f7d62')}">${letter}</span>`;
   };
-  WD.launcherGrid = (items) => !items.length ? `<p class="muted">등록된 바로가기가 없습니다. <a href="#/launcher">원클릭 런처</a>에서 블로그·인스타그램·거래처·업무 포털을 추가하세요.</p>` : `<div class="launcher-grid">${items.map((l) => `<a class="launch" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer" title="${esc(l.url)}">${WD.launcherIcon(l)}<b>${esc(l.name)}</b><small>${esc(l.category || '')}</small></a>`).join('')}</div>`;
+  WD.launcherGrid = (items) => !items.length ? `<p class="muted">등록된 바로가기가 없습니다. <a href="#/launcher">원클릭 런처</a>에서 블로그·인스타그램·거래처·업무 포털을 추가하세요.</p>` : `<div class="launcher-grid">${items.map((l) => {
+    const url = String(l.url || '');
+    if (url.startsWith('#action:')) {
+      return `<button type="button" class="launch" data-launch-action="${esc(url.slice(8))}" title="${esc(l.name)}">${WD.launcherIcon(l)}<b>${esc(l.name)}</b><small>${esc(l.category || '')}</small></button>`;
+    }
+    const isInternal = url.startsWith('#');
+    return `<a class="launch" href="${esc(url)}" ${isInternal ? '' : 'target="_blank" rel="noopener noreferrer"'} title="${esc(url)}">${WD.launcherIcon(l)}<b>${esc(l.name)}</b><small>${esc(l.category || '')}</small></a>`;
+  }).join('')}</div>`;
+  WD.bindLauncher = (el, u) => {
+    el.querySelectorAll('[data-launch-action]').forEach((b) => b.addEventListener('click', () => {
+      const act = b.dataset.launchAction;
+      if (act === 'register') WD.registerFlow?.(u || WD.auth.current());
+      else if (act === 'ai-settings') WD.gemini?.openSettingsModal?.();
+    }));
+  };
 
   async function drawChart(canvas, rows) {
     try { await WD.ui.loadScript(WD.ui.LIBS.chart); } catch (e) { canvas.replaceWith(Object.assign(document.createElement('p'), { className: 'muted', textContent: '차트 라이브러리를 불러오지 못했습니다.' })); return; }
@@ -185,6 +203,7 @@
       </div></div>`;
     drawChart(el.querySelector('#fin-chart'), fin);
     WD.bindNotices(el, u);
+    WD.bindLauncher(el, u);
   }
 
   function staffDash(el, u) {
