@@ -182,12 +182,54 @@
           <div class="ai-msg-meta"><b>${m.role === 'user' ? esc(u.name) : '우리두리 AI'}</b>${m.model ? `<span class="tag">${esc(m.model)}</span>` : ''}</div>
           ${m.thoughts ? `<details class="ai-think"><summary>사고 과정 보기 (Thinking)</summary><div class="ai-think-body">${formatMdLight(m.thoughts)}</div></details>` : ''}
           <div class="ai-msg-body">${formatMdLight(m.text)}</div>
+          ${m.sns ? `<div class="ai-res mt-s">
+            ${m.sns.instagram?.caption ? `<div class="ai-row"><div><b>인스타그램 초안</b><p class="tiny mt-xs pre">${esc(m.sns.instagram.caption)}\n${esc((m.sns.instagram.hashtags || []).join(' '))}</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-pub="${idx}:instagram">${I('send', 'xs')} 인스타 자동 업로드</button><button type="button" class="btn sm ghost" data-chat-copy-ig="${idx}">복사</button></div></div>` : ''}
+            ${m.sns.blog?.title ? `<div class="ai-row"><div><b>블로그 초안: ${esc(m.sns.blog.title)}</b><p class="tiny muted mt-xs">${esc(m.sns.blog.summary || '')}</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-pub="${idx}:blog">${I('send', 'xs')} 블로그 자동 업로드</button><button type="button" class="btn sm ghost" data-chat-copy-bl="${idx}">복사</button><a class="btn sm ghost" href="https://blog.naver.com/wooriduri1004" target="_blank" rel="noopener noreferrer">블로그 열기</a></div></div>` : ''}
+          </div>` : ''}
+          ${m.autoDoc ? `<div class="ai-res mt-s"><div class="ai-row"><div><b>자동 제작 문서: ${esc(m.autoDoc.title)}</b><p class="tiny muted mt-xs">${esc(m.autoDoc.summary || '')}</p></div>${writable.length ? `<button type="button" class="btn sm primary" data-chat-regdoc="${idx}">${I('save', 'xs')} 문서함에 바로 등록</button>` : ''}</div></div>` : ''}
           ${m.role === 'model' ? `<div class="ai-msg-actions">
             <button type="button" class="btn sm ghost" data-copy-msg="${idx}">복사</button>
             ${writable.length ? `<button type="button" class="btn sm ghost" data-save-msg="${idx}">${I('doc', 'xs')} 문서함에 저장</button>` : ''}
           </div>` : ''}
         </div>`).join('');
       logEl.scrollTop = logEl.scrollHeight;
+
+      logEl.querySelectorAll('[data-chat-copy-ig]').forEach((b) => b.addEventListener('click', async () => {
+        const ig = messages[+b.dataset.chatCopyIg]?.sns?.instagram;
+        if (!ig) return;
+        await copyText(`${ig.caption || ''}\n\n${(ig.hashtags || []).join(' ')}`.trim());
+        WD.ui.toast('인스타그램 본문·해시태그를 복사했습니다.');
+      }));
+      logEl.querySelectorAll('[data-chat-copy-bl]').forEach((b) => b.addEventListener('click', async () => {
+        const bl = messages[+b.dataset.chatCopyBl]?.sns?.blog;
+        if (!bl) return;
+        const tmp = document.createElement('div'); tmp.innerHTML = bl.html || '';
+        await copyText(`${bl.title || ''}\n\n${tmp.innerText || tmp.textContent || ''}`);
+        WD.ui.toast('블로그 제목·본문을 복사했습니다.');
+      }));
+      logEl.querySelectorAll('[data-chat-pub]').forEach((b) => b.addEventListener('click', async () => {
+        const [idxStr, ch] = b.dataset.chatPub.split(':');
+        const sns = messages[+idxStr]?.sns;
+        if (!sns) return;
+        b.disabled = true;
+        try {
+          const payload = ch === 'instagram'
+            ? { caption: `${sns.instagram.caption || ''}\n\n${(sns.instagram.hashtags || []).join(' ')}`.trim(), hashtags: sns.instagram.hashtags || [], slides: sns.instagram.slides || [] }
+            : { title: sns.blog.title || '', html: sns.blog.html || '', summary: sns.blog.summary || '', tags: sns.blog.tags || [] };
+          await WD.gemini.publishSocialPost({ channel: ch, payload });
+          WD.ui.toast(`${ch === 'instagram' ? '인스타그램' : '블로그'} 자동 업로드를 전송했습니다!`);
+        } catch (err) {
+          WD.ui.toast(err.message, 'error');
+          if (err.message.includes('웹훅')) WD.gemini.openSnsSettingsModal();
+        } finally { b.disabled = false; }
+      }));
+      logEl.querySelectorAll('[data-chat-regdoc]').forEach((b) => b.addEventListener('click', () => {
+        const docData = messages[+b.dataset.chatRegdoc]?.autoDoc;
+        if (!docData || !writable.length) return;
+        const d = WD.wf.createDoc({ title: docData.title, kind: 'doc', folderId: writable[0].id, content: docData.html, docDate: today, memo: docData.summary, tags: docData.tags, note: '우리두리 AI 채팅 자동 제작' });
+        WD.ui.toast('통합 문서함에 등록했습니다.');
+        WD.app.go(`#/doc/${d.id}`);
+      }));
 
       logEl.querySelectorAll('[data-copy-msg]').forEach((b) => b.addEventListener('click', async () => {
         const msg = messages[+b.dataset.copyMsg];
@@ -231,8 +273,20 @@
       logEl.scrollTop = logEl.scrollHeight;
 
       try {
-        const res = await WD.gemini.chat({ messages, thinking, useCompanyContext, user: u });
-        messages.push({ role: 'model', text: res.text, thoughts: res.thoughts, model: res.model });
+        const isSns = /(블로그|인스타|포스팅|피드).*(작성|써|올려|업로드|만들)/.test(text);
+        const isAutoDoc = !isSns && /(문서|보고서|공문|안내문|회의록|계획서|가정통신문).*(작성|만들|제작|생성)/.test(text);
+        if (isSns) {
+          const ch = /인스타/.test(text) && !/블로그/.test(text) ? 'instagram' : (/블로그/.test(text) && !/인스타/.test(text) ? 'blog' : 'all');
+          const sns = await WD.gemini.generateSocialPost({ channel: ch, topic: text, keyPoints: text });
+          const summaryMsg = `${ch === 'instagram' ? '인스타그램' : ch === 'blog' ? '네이버 블로그' : '인스타그램·블로그'} 원고를 자동 생성했습니다. 아래 버튼으로 바로 자동 업로드(웹훅 연동 시)하거나 복사해 발행하실 수 있습니다.`;
+          messages.push({ role: 'model', text: summaryMsg, sns, model: WD.gemini.getStatus().model });
+        } else if (isAutoDoc) {
+          const autoDoc = await WD.gemini.autoCreateDocContent({ docType: '실무 문서', title: '', folderName: writable[0]?.name || '수업·운영', docDate: today, keyPoints: text });
+          messages.push({ role: 'model', text: `'${autoDoc.title}' 문서를 자동 제작했습니다. 아래 [문서함에 바로 등록] 버튼을 누르면 즉시 저장되고 편집 화면으로 이동합니다.`, autoDoc, model: WD.gemini.getStatus().model });
+        } else {
+          const res = await WD.gemini.chat({ messages, thinking, useCompanyContext, user: u });
+          messages.push({ role: 'model', text: res.text, thoughts: res.thoughts, model: res.model });
+        }
         saveChat();
         renderChat();
       } catch (err) {

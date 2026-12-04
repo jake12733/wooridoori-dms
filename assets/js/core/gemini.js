@@ -604,7 +604,7 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     }
   }
 
-  function openSnsSettingsModal(onSaved) {
+  function openSnsSettingsModalBase(onSaved) {
     const cfg = getSnsConfig();
     return WD.ui.modal({
       title: '인스타 · 블로그 자동 업로드 연동 설정',
@@ -623,7 +623,12 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
           <span>블로그 자동 업로드 웹훅 URL (Make / n8n / 자체 서버)</span>
           <input type="url" data-s-blog value="${esc(cfg.blogWebhookUrl)}" placeholder="https://hook.eu2.make.com/... 또는 https://your-server/publish">
         </label>
-        <p class="tiny muted">웹훅 호출 시 <code>{ channel, title, caption, hashtags, html, imageUrl, tags }</code> JSON이 POST로 전송됩니다.</p>
+        <div class="row gap-s wrap mt-s">
+          <button type="button" class="btn sm ghost" data-s-test="instagram">${icon('send')} 인스타 웹훅 테스트</button>
+          <button type="button" class="btn sm ghost" data-s-test="blog">${icon('send')} 블로그 웹훅 테스트</button>
+          <span class="tiny muted" data-s-stat></span>
+        </div>
+        <p class="tiny muted mt-s">웹훅 호출 시 <code>{ channel, title, caption, hashtags, html, imageUrl, tags }</code> JSON이 POST로 전송됩니다.</p>
       `,
       onOk: (w) => {
         const saved = saveSnsConfig({
@@ -634,6 +639,41 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
         onSaved && onSaved(saved);
       },
     });
+  }
+
+  function openSnsSettingsModalWithEvents(onSaved) {
+    const m = openSnsSettingsModalBase(onSaved);
+    const el = m.el;
+    const stat = el.querySelector('[data-s-stat]');
+    el.querySelectorAll('[data-s-test]').forEach((b) => b.addEventListener('click', async () => {
+      const ch = b.dataset.sTest;
+      const instaUrl = el.querySelector('[data-s-insta]').value.trim();
+      const blogUrl = el.querySelector('[data-s-blog]').value.trim();
+      saveSnsConfig({ instaWebhookUrl: instaUrl, blogWebhookUrl: blogUrl });
+      b.disabled = true;
+      stat.textContent = '웹훅 테스트 전송 중…';
+      try {
+        await publishSocialPost({
+          channel: ch,
+          payload: {
+            test: true,
+            title: '우리두리 DMS 웹훅 연결 테스트',
+            caption: '우리두리사회적협동조합 DMS 웹훅 테스트 메시지입니다.',
+            hashtags: ['#우리두리사회적협동조합', '#테스트'],
+            html: '<p>우리두리사회적협동조합 DMS 웹훅 테스트 본문입니다.</p>',
+            tags: ['테스트'],
+          },
+        });
+        stat.textContent = `${ch === 'instagram' ? '인스타' : '블로그'} 웹훅 테스트 성공`;
+        WD.ui.toast('웹훅 테스트 전송에 성공했습니다.');
+      } catch (err) {
+        stat.textContent = err.message;
+        WD.ui.toast(err.message, 'error');
+      } finally {
+        b.disabled = false;
+      }
+    }));
+    return m;
   }
 
   WD.gemini = {
@@ -655,7 +695,7 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     getSnsConfig,
     saveSnsConfig,
     publishSocialPost,
-    openSnsSettingsModal,
+    openSnsSettingsModal: openSnsSettingsModalWithEvents,
     testConnection,
     openSettingsModal,
   };
