@@ -108,17 +108,21 @@
     return `Gemini API 오류 (${status}): ${detail || '알 수 없는 오류'}`;
   }
 
-  async function call({ prompt, systemInstruction = '', responseJson = false, task = 'generate', payload = null, timeoutMs = 30000 }) {
+  async function call({ prompt = '', contents = null, systemInstruction = '', responseJson = false, thinking = false, returnMeta = false, task = 'generate', payload = null, timeoutMs = 45000 }) {
     const cfg = getConfig();
     if (cfg.mode === 'proxy' && !cfg.proxyUrl) {
-      throw new GeminiConfigError('프록시 엔드포인트 URL이 설정되지 않았습니다. [AI 설정]에서 주소를 입력해 주세요.');
+      throw new GeminiConfigError('프록시 엔드포인트 URL이 설정되지 않았습니다. [API 설정]에서 주소를 입력해 주세요.');
     }
     if (cfg.mode === 'direct' && !cfg.apiKey) {
-      throw new GeminiConfigError('Gemini API 키가 설정되지 않았습니다. [AI 설정]에서 키를 입력해 주세요.');
+      throw new GeminiConfigError('Gemini API 키가 설정되지 않았습니다. [API 설정]에서 키를 입력해 주세요.');
     }
 
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    const activeModel = thinking && cfg.model === DEFAULT_MODEL ? 'gemini-4-argon' : cfg.model;
+    const reqContents = Array.isArray(contents) && contents.length
+      ? contents
+      : [{ role: 'user', parts: [{ text: prompt }] }];
 
     try {
       let res;
@@ -128,22 +132,26 @@
           headers: { 'Content-Type': 'application/json' },
           signal: ctl.signal,
           body: JSON.stringify({
-            model: cfg.model,
+            model: activeModel,
             prompt,
+            contents: reqContents,
             systemInstruction,
             responseJson,
+            thinking,
             task,
             payload,
           }),
         });
       } else {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`;
+        const generationConfig = {
+          temperature: thinking ? 0.5 : 0.3,
+          ...(responseJson ? { responseMimeType: 'application/json' } : {}),
+          ...(thinking ? { thinkingConfig: { includeThoughts: true } } : {}),
+        };
         const body = {
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.3,
-            ...(responseJson ? { responseMimeType: 'application/json' } : {}),
-          },
+          contents: reqContents,
+          generationConfig,
         };
         if (systemInstruction) {
           body.systemInstruction = { parts: [{ text: systemInstruction }] };
@@ -165,14 +173,17 @@
         throw new Error(formatApiError(res.status, msg));
       }
 
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const thoughts = parts.filter((p) => p.thought && p.text).map((p) => p.text).join('\n').trim() || String(data?.thoughts || '').trim();
       const text =
-        data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') ||
+        parts.filter((p) => !p.thought).map((p) => p.text || '').join('') ||
         data?.text ||
         data?.result ||
         '';
       if (!text.trim()) throw new Error('Gemini API로부터 유효한 응답 텍스트를 받지 못했습니다.');
 
-      return responseJson ? parseJsonResponse(text) : text.trim();
+      const parsed = responseJson ? parseJsonResponse(text) : text.trim();
+      return returnMeta ? { text: parsed, thoughts, model: activeModel } : parsed;
     } catch (err) {
       if (err.name === 'AbortError') throw new Error('Gemini API 응답 시간이 초과되었습니다. 네트워크 상태를 확인해 주세요.');
       if (err instanceof GeminiConfigError) throw err;
@@ -402,6 +413,216 @@ ${sourceText}
     return m;
   }
 
+  /** 로그인 사용자 직급 권한에 맞춘 사내 데이터 컨텍스트 요약 */
+  function buildCompanyContext(u) {
+    if (!u || !WD.db) return '';
+    const isTop = WD.isTop(u);
+    const docs = (WD.api?.documents?.visible ? WD.api.documents.visible() : [])
+      .slice()
+      .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+      .slice(0, 15)
+      .map((d) => `- [${WD.folderPath(d.folderId)}] ${d.title} (${WD.STATUS[d.status]?.label || d.status}, 기준일:${d.docDate || WD.ymd(new Date(d.createdAt))}${d.tags?.length ? ', 태그:' + d.tags.join('/') : ''}${d.memo ? ', 메모:' + d.memo.slice(0, 60) : ''})`);
+    const notices = (WD.db.notices || []).slice(0, 5).map((n) => `- ${n.title}: ${String(n.body || '').slice(0, 80)}`);
+
+    const lines = [
+      `[사용자] ${u.name} (${WD.ROLE_LABEL[u.role] || u.role}, ${u.dept || ''})`,
+      `[열람 가능 최근 문서 ${docs.length}건]\n${docs.join('\n') || '- 없음'}`,
+      `[최근 공지사항]\n${notices.join('\n') || '- 없음'}`,
+    ];
+
+    if (isTop) {
+      const alerts = (WD.wf?.expiryAlerts ? WD.wf.expiryAlerts() : []).slice(0, 8)
+        .map((a) => `- [${a.bucket}] ${a.kind}: ${a.title} (만료일 ${a.end})`);
+      const fin = (WD.financeByMonth ? WD.financeByMonth() : []).slice(-3)
+        .map((f) => `- ${f.month}: 매출 ${WD.won(f.rev)}, 지출 ${WD.won(f.exp)}, 순수익 ${WD.won(f.net)}`);
+      lines.push(`[계약·서류 만료 임박]\n${alerts.join('\n') || '- 없음'}`);
+      lines.push(`[최근 경영·매출 요약]\n${fin.join('\n') || '- 없음'}`);
+    } else {
+      const myAtt = (WD.api?.attendance?.mine ? WD.api.attendance.mine({ month: WD.monthKey() }) : []).slice(0, 10)
+        .map((a) => `${a.date}:${a.status}`);
+      lines.push(`[내 이번 달 근태] ${myAtt.join(', ') || '기록 없음'}`);
+    }
+    return lines.join('\n\n');
+  }
+
+  /** OpenAI 스타일 멀티턴 대화 + 깊은 사고(Thinking) 모드 */
+  async function chat({ messages = [], thinking = false, useCompanyContext = true, user = null }) {
+    const u = user || WD.auth?.currentRaw?.();
+    const ctxText = useCompanyContext && u ? buildCompanyContext(u) : '';
+    const systemInstruction = [
+      '당신은 우리두리사회적협동조합 문서관리시스템의 자체 AI 비서 "우리두리 AI"입니다.',
+      '항상 정확하고 실무에 바로 쓸 수 있는 한국어로 답변하세요. 사내 데이터가 제공된 경우 그 근거를 바탕으로 답하고, 없는 정보는 추측하지 마세요.',
+      thinking ? '복잡한 질문이나 기획/분석 요청에는 단계별로 논리적으로 사고한 뒤 명확한 결론과 실행 항목을 제시하세요.' : '',
+      ctxText ? `\n[현재 사내 시스템 데이터]\n${ctxText}` : '',
+    ].filter(Boolean).join('\n');
+
+    const contents = messages
+      .filter((m) => m && m.text)
+      .slice(-14)
+      .map((m) => ({ role: m.role === 'model' ? 'model' : 'user', parts: [{ text: m.text }] }));
+
+    return call({
+      contents,
+      systemInstruction,
+      thinking,
+      returnMeta: true,
+      task: 'chat',
+      timeoutMs: 60000,
+    });
+  }
+
+  /** 자동 문서 제작 시스템: 완성형 HTML 문서 + 제목 + 요약 + 태그 생성 */
+  async function autoCreateDocContent({ docType = '결과보고서', title = '', folderName = '수업·운영', docDate = '', audience = '', keyPoints = '', tone = '공식·실무형' }) {
+    if (!String(title || '').trim() && !String(keyPoints || '').trim()) {
+      throw new Error('문서 제목 또는 핵심 내용을 입력해 주세요.');
+    }
+    const systemInstruction = '당신은 사회적협동조합의 전문 문서 작성 AI입니다. 반드시 요청된 JSON 스키마로만 응답하세요.';
+    const prompt = `다음 조건에 맞는 실무 문서를 완성형으로 작성해 주세요.
+
+- 문서 유형: ${docType}
+- 희망 제목: ${title || '(내용에 맞게 자동 작성)'}
+- 분류: ${folderName}
+- 기준일: ${docDate || WD.ymd?.() || ''}
+- 수신/대상: ${audience || '내부 공유'}
+- 문체: ${tone}
+- 핵심 포함 내용:
+${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
+
+[응답 JSON 형식]
+{
+  "title": "최종 문서 제목",
+  "summary": "문서 핵심 요약 (2문장)",
+  "tags": ["태그1", "태그2", "태그3"],
+  "html": "<h2>...</h2><p>...</p><ul><li>...</li></ul> 등 바로 문서 편집기에 넣을 수 있는 완성형 HTML 본문 (표가 필요하면 <table> 사용, 마크다운 코드블록 금지)"
+}`;
+
+    const res = await call({ prompt, systemInstruction, responseJson: true, thinking: true, task: 'auto_doc', timeoutMs: 60000 });
+    return {
+      title: String(res.title || title || `${docType} ${docDate}`).trim(),
+      summary: String(res.summary || '').trim(),
+      tags: Array.isArray(res.tags) ? res.tags.map((t) => String(t).replace(/^#/, '').trim()).filter(Boolean).slice(0, 6) : [],
+      html: String(res.html || '<p></p>').replace(/^```(?:html)?\s*/i, '').replace(/\s*```$/i, '').trim(),
+    };
+  }
+
+  /** 인스타 & 네이버 블로그 자동 글 작성 */
+  async function generateSocialPost({ channel = 'all', topic = '', target = '', keyPoints = '', cta = '', tone = '따뜻하고 신뢰감 있는 협동조합 톤' }) {
+    if (!String(topic || '').trim() && !String(keyPoints || '').trim()) {
+      throw new Error('홍보 주제 또는 핵심 내용을 입력해 주세요.');
+    }
+    const systemInstruction = '당신은 우리두리사회적협동조합의 홍보·콘텐츠 마케터 AI입니다. 반드시 요청된 JSON 스키마로만 응답하세요.';
+    const prompt = `다음 주제로 SNS/블로그 콘텐츠를 작성해 주세요.
+
+- 생성 대상: ${channel === 'instagram' ? '인스타그램만' : channel === 'blog' ? '네이버 블로그만' : '인스타그램 + 네이버 블로그 동시'}
+- 주제: ${topic}
+- 타겟 독자: ${target || '학부모, 지역사회, 교육 기관'}
+- 문체/톤: ${tone}
+- 핵심 전달 사항: ${keyPoints || '(주제에 맞게 구성)'}
+- 행동 유도(CTA): ${cta || '문의 및 신청 안내'}
+
+[응답 JSON 형식]
+{
+  "instagram": {
+    "caption": "이모지와 줄바꿈이 자연스럽게 들어간 인스타그램 본문 (CTA 포함)",
+    "hashtags": ["#우리두리사회적협동조합", "#방과후교육", "..."],
+    "slides": ["카드뉴스 1장 표지 문구", "2장 핵심 문구", "3장 안내/CTA 문구"]
+  },
+  "blog": {
+    "title": "네이버 검색에 잘 걸리는 블로그 제목",
+    "summary": "글 요약 2문장",
+    "tags": ["키워드1", "키워드2", "키워드3"],
+    "html": "<h2>소제목</h2><p>가독성 좋은 블로그 본문 단락...</p><ul><li>...</li></ul> (완성형 HTML)"
+  }
+}`;
+
+    const res = await call({ prompt, systemInstruction, responseJson: true, task: 'social_post', timeoutMs: 60000 });
+    return {
+      instagram: res.instagram || { caption: '', hashtags: [], slides: [] },
+      blog: res.blog || { title: '', summary: '', tags: [], html: '' },
+    };
+  }
+
+  /* ---------- SNS / 블로그 자동 업로드 웹훅 연동 ---------- */
+  const SNS_KEY = 'wd_sns_cfg';
+  function getSnsConfig() {
+    try {
+      const raw = localStorage.getItem(SNS_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return {
+        instaWebhookUrl: String(parsed.instaWebhookUrl || '').trim(),
+        blogWebhookUrl: String(parsed.blogWebhookUrl || '').trim(),
+      };
+    } catch (e) {
+      return { instaWebhookUrl: '', blogWebhookUrl: '' };
+    }
+  }
+  function saveSnsConfig({ instaWebhookUrl = '', blogWebhookUrl = '' } = {}) {
+    const clean = {
+      instaWebhookUrl: String(instaWebhookUrl || '').trim(),
+      blogWebhookUrl: String(blogWebhookUrl || '').trim(),
+    };
+    localStorage.setItem(SNS_KEY, JSON.stringify(clean));
+    return clean;
+  }
+
+  async function publishSocialPost({ channel, payload }) {
+    const cfg = getSnsConfig();
+    const url = channel === 'instagram' ? cfg.instaWebhookUrl : cfg.blogWebhookUrl;
+    if (!url) {
+      throw new Error(`${channel === 'instagram' ? '인스타그램' : '블로그'} 자동 업로드 웹훅 URL이 설정되지 않았습니다. [SNS 연동 설정]에서 등록하거나, 아래 [원클릭 복사]를 이용해 주세요.`);
+    }
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctl.signal,
+        body: JSON.stringify({ channel, source: 'wooridoori-dms', createdAt: WD.now?.() || new Date().toISOString(), ...payload }),
+      });
+      if (!res.ok) throw new Error(`업로드 웹훅 응답 오류 (${res.status})`);
+      return await res.json().catch(() => ({ ok: true }));
+    } catch (err) {
+      if (err.name === 'AbortError') throw new Error('자동 업로드 웹훅 응답 시간이 초과되었습니다.');
+      if (err instanceof TypeError) throw new Error('웹훅 URL 연결 또는 CORS 오류가 발생했습니다. 엔드포인트 CORS 설정을 확인해 주세요.');
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function openSnsSettingsModal(onSaved) {
+    const cfg = getSnsConfig();
+    return WD.ui.modal({
+      title: '인스타 · 블로그 자동 업로드 연동 설정',
+      okText: '저장',
+      size: 'md',
+      body: `
+        <div class="alert alert-info slim">
+          ${icon('info')}
+          <span>Make · Zapier · n8n 또는 자체 서버/Meta Graph API 프록시 웹훅 URL을 등록하면 생성된 글을 원클릭으로 자동 발행할 수 있습니다. (미등록 시 원클릭 복사 + 채널 열기 지원)</span>
+        </div>
+        <label class="fld">
+          <span>인스타그램 자동 업로드 웹훅 / Meta 프록시 URL</span>
+          <input type="url" data-s-insta value="${esc(cfg.instaWebhookUrl)}" placeholder="https://hook.eu2.make.com/... 또는 프록시 URL">
+        </label>
+        <label class="fld">
+          <span>블로그 자동 업로드 웹훅 URL (Make / n8n / 자체 서버)</span>
+          <input type="url" data-s-blog value="${esc(cfg.blogWebhookUrl)}" placeholder="https://hook.eu2.make.com/... 또는 https://your-server/publish">
+        </label>
+        <p class="tiny muted">웹훅 호출 시 <code>{ channel, title, caption, hashtags, html, imageUrl, tags }</code> JSON이 POST로 전송됩니다.</p>
+      `,
+      onOk: (w) => {
+        const saved = saveSnsConfig({
+          instaWebhookUrl: w.querySelector('[data-s-insta]').value,
+          blogWebhookUrl: w.querySelector('[data-s-blog]').value,
+        });
+        WD.ui.toast('SNS 연동 설정을 저장했습니다.');
+        onSaved && onSaved(saved);
+      },
+    });
+  }
+
   WD.gemini = {
     MODELS,
     DEFAULT_MODEL,
@@ -414,6 +635,14 @@ ${sourceText}
     extractPlainText,
     analyzeDocument,
     generateDraft,
+    buildCompanyContext,
+    chat,
+    autoCreateDocContent,
+    generateSocialPost,
+    getSnsConfig,
+    saveSnsConfig,
+    publishSocialPost,
+    openSnsSettingsModal,
     testConnection,
     openSettingsModal,
   };

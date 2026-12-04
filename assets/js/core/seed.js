@@ -77,7 +77,7 @@
   ];
   const SYSTEM_LAUNCHERS = [
     { name: '새 문서 · 항목 등록', url: '#action:register', category: '문서 · AI', color: '#2f7d62', icon: 'plus' },
-    { name: 'Gemini AI 설정', url: '#action:ai-settings', category: '문서 · AI', color: '#7a55c2', icon: 'sparkles' },
+    { name: 'AI', url: '#/ai', category: '문서 · AI', color: '#7a55c2', icon: 'sparkles' },
     { name: '통합 문서함', url: '#/docs', category: '문서 · AI', color: '#3c6fb4', icon: 'folder' },
   ];
   const norm = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
@@ -88,9 +88,15 @@
       DEFAULT_LAUNCHERS.slice().reverse().forEach((l) => { if (!db.launchers.some((x) => norm(x.url) === norm(l.url))) db.launchers.unshift({ id: WD.uid('l'), ...l }); });
       db.launcherDefaults1 = true; ch = true;
     }
-    if (!db.launcherDefaults2) { // 문서 추가 · Gemini AI 바로가기 (1회 추가)
+    if (!db.launcherDefaults2) { // 문서 추가 · AI 바로가기 (1회 추가)
       SYSTEM_LAUNCHERS.slice().reverse().forEach((l) => { if (!db.launchers.some((x) => norm(x.url) === norm(l.url))) db.launchers.unshift({ id: WD.uid('l'), ...l }); });
       db.launcherDefaults2 = true; ch = true;
+    }
+    if (!db.launcherDefaults3) { // 기존 'Gemini AI 설정' 카드를 전용 'AI'(#/ai)로 업그레이드
+      const oldAi = db.launchers.find((x) => norm(x.url) === '#action:ai-settings');
+      if (oldAi) { oldAi.name = 'AI'; oldAi.url = '#/ai'; oldAi.icon = 'sparkles'; ch = true; }
+      else if (!db.launchers.some((x) => norm(x.url) === '#/ai')) { db.launchers.unshift({ id: WD.uid('l'), name: 'AI', url: '#/ai', category: '문서 · AI', color: '#7a55c2', icon: 'sparkles' }); ch = true; }
+      db.launcherDefaults3 = true;
     }
     return ch;
   };

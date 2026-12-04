@@ -915,3 +915,23 @@ body.preview-on .topbar { background: #fffaf0; }
 button.launch { cursor: pointer; }
 .launch-ico.sys .ic { width: 22px; height: 22px; }
 .launch-mini .launch-ico.sys .ic { width: 15px; height: 15px; }
+
+/* v16 — 우리두리 AI 워크스페이스 (#/ai) */
+.ai-chat-card { display: flex; flex-direction: column; gap: 12px; }
+.ai-chat-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--line2); }
+.ai-chat-log { min-height: 320px; max-height: 520px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 6px 2px; }
+.ai-empty-chat { margin: auto; text-align: center; max-width: 440px; padding: 36px 16px; display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--g7); }
+.ai-empty-chat .ic { width: 32px; height: 32px; }
+.ai-msg { max-width: 86%; padding: 11px 14px; border-radius: 13px; border: 1px solid var(--line2); background: #fff; }
+.ai-msg.user { align-self: flex-end; background: var(--g0); border-color: var(--g1); }
+.ai-msg.bot { align-self: flex-start; background: #fff; }
+.ai-msg-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+.ai-msg-meta b { color: var(--ink); }
+.ai-msg-body { font-size: 13.5px; line-height: 1.6; word-break: break-word; }
+.ai-msg-actions { display: flex; gap: 6px; margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line2); }
+.ai-think { margin: 4px 0 8px; padding: 8px 10px; background: #f8f6f0; border: 1px solid var(--line); border-radius: 9px; font-size: 12.5px; }
+.ai-think summary { cursor: pointer; font-weight: 700; color: var(--violet); }
+.ai-think-body { margin-top: 6px; color: var(--ink2); line-height: 1.5; }
+.ai-quick-prompts { display: flex; gap: 6px; flex-wrap: wrap; }
+.ai-composer { display: flex; gap: 10px; align-items: flex-end; border-top: 1px solid var(--line2); padding-top: 12px; }
+.ai-composer textarea { flex: 1; resize: vertical; min-height: 48px; }

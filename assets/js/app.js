@@ -14,6 +14,7 @@
   const NAV = [
     { path: '/dashboard', label: '대시보드', icon: 'home', roles: CEO },
     { path: '/docs', label: '통합 문서함', icon: 'folder', roles: ALL },
+    { path: '/ai', label: 'AI', icon: 'sparkles', roles: ALL },
     { path: '/notices', label: '공지사항', icon: 'megaphone', badge: 'notice', roles: ALL }, // 대표·관리자 작성 / 실장·직원 열람
     { path: '/attendance', label: '출결·근태', icon: 'clock', roles: ['manager', 'staff'] }, // 실장·직원: 본인 출결 체크용 단독 메뉴
     { path: '/inbox', label: '알림함', icon: 'inbox', badge: 'inbox', roles: ALL },
@@ -34,7 +35,7 @@
   ];
 
   const ROUTES = [
-    ['/dashboard', 'dashboard', CEO], ['/docs', 'docs', ALL], ['/docs/:folder', 'docs', ALL], ['/doc/:id', 'docView', ALL], ['/new/:kind', 'newDoc', ALL],
+    ['/dashboard', 'dashboard', CEO], ['/docs', 'docs', ALL], ['/docs/:folder', 'docs', ALL], ['/doc/:id', 'docView', ALL], ['/new/:kind', 'newDoc', ALL], ['/ai', 'ai', ALL],
     ['/templates', 'templates', ALL], ['/inbox', 'inbox', ALL], ['/notices', 'notices', ALL], ['/workflow', 'workflow', CEO], ['/checklist', 'checklist', CHECK],
     ['/contracts', 'contracts', CEO], ['/contract/:id', 'contract', CEO], ['/attendance', 'attendance', ALL], ['/attendance/me', 'attendanceMe', ['admin']],
     ['/finance', 'finance', CEO], ['/people', 'people', CEO], ['/vault', 'vault', CEO], ['/audit', 'audit', CEO], ['/launcher', 'launcher', CEO],
