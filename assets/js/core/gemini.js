@@ -29,6 +29,34 @@
     }
   }
 
+
+  /* ---------- 내장 무료 AI: Firebase AI Logic(Gemini Developer API) + App Check ----------
+   * 키를 브라우저마다 넣지 않아도 모든 PC·폰에서 바로 작동. 웹 설정값(apiKey 등)은 공개용 값이며
+   * 실제 Gemini 키는 Firebase 안에만 있음. App Check(reCAPTCHA)로 jake12733.github.io 에서만 호출 허용. */
+  const BUILTIN = {
+    firebase: {"apiKey":"AIzaSyDKxEAVU-rlNlC0PRGq8U6LqWnvH41qSmc","authDomain":"gen-lang-client-0134879762.firebaseapp.com","projectId":"gen-lang-client-0134879762","storageBucket":"gen-lang-client-0134879762.firebasestorage.app","messagingSenderId":"287279908997","appId":"1:287279908997:web:624d10f3fae08d9c5981ec"},
+    siteKey: '6LcUL0EuAAAAABkwmb5pyiMob20IGY7IAnZ_psun',
+    sdk: '12.6.0',
+    model: 'gemini-4-hydrogen',
+    fallback: 'gemini-3.5-flash-lite',
+  };
+  let appCheckP = null;
+  async function builtinToken() {
+    if (!appCheckP) {
+      appCheckP = (async () => {
+        const base = `https://www.gstatic.com/firebasejs/${BUILTIN.sdk}`;
+        const { initializeApp, getApps } = await import(`${base}/firebase-app.js`);
+        const { initializeAppCheck, ReCaptchaEnterpriseProvider, getToken } = await import(`${base}/firebase-app-check.js`);
+        const app = getApps().find((a) => a.name === 'wd-ai') || initializeApp(BUILTIN.firebase, 'wd-ai');
+        const appCheck = initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(BUILTIN.siteKey), isTokenAutoRefreshEnabled: true });
+        return { appCheck, getToken };
+      })().catch((e) => { appCheckP = null; throw e; });
+    }
+    const { appCheck, getToken } = await appCheckP;
+    const t = await getToken(appCheck, false);
+    return t.token;
+  }
+
   function readStorage(store) {
     try {
       const raw = store.getItem(CFG_KEY);
@@ -43,12 +71,13 @@
     const ses = readStorage(sessionStorage);
     const loc = readStorage(localStorage);
     const src = env || ses || loc || {};
-    const mode = src.mode === 'proxy' || (!src.apiKey && src.proxyUrl) ? 'proxy' : 'direct';
+    const none = !env && !ses && !loc;
+    const mode = none ? 'builtin' : (src.mode === 'proxy' || (!src.apiKey && src.proxyUrl) ? 'proxy' : 'direct');
     return {
       mode,
       apiKey: String(src.apiKey || '').trim(),
       proxyUrl: String(src.proxyUrl || '').trim(),
-      model: MODELS.some((m) => m.id === src.model) ? src.model : DEFAULT_MODEL,
+      model: none ? BUILTIN.model : (MODELS.some((m) => m.id === src.model) ? src.model : DEFAULT_MODEL),
       persist: env ? 'env' : ses ? 'session' : loc ? 'local' : 'session',
       source: env ? 'env' : ses ? 'session' : loc ? 'local' : 'none',
     };
@@ -81,7 +110,7 @@
 
   function getStatus() {
     const cfg = getConfig();
-    const configured = cfg.mode === 'proxy' ? !!cfg.proxyUrl : !!cfg.apiKey;
+    const configured = cfg.mode === 'builtin' ? true : cfg.mode === 'proxy' ? !!cfg.proxyUrl : !!cfg.apiKey;
     return {
       ...cfg,
       configured,
@@ -135,7 +164,22 @@
       const timer = setTimeout(() => ctl.abort(), timeoutMs);
       try {
         let res;
-        if (cfg.mode === 'proxy') {
+        if (cfg.mode === 'builtin') {
+          const generationConfig = {
+            temperature: useThinking ? 0.5 : 0.3,
+            ...(responseJson ? { responseMimeType: 'application/json' } : {}),
+          };
+          const body = { contents: reqContents, generationConfig };
+          if (systemInstruction) body.systemInstruction = { parts: [{ text: systemInstruction }] };
+          let token = '';
+          try { token = await builtinToken(); } catch (e) { const er = new Error('내장 AI 보안 확인(App Check)에 실패했습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.'); er.status = 401; throw er; }
+          res = await fetch(`https://firebasevertexai.googleapis.com/v1beta/projects/${BUILTIN.firebase.projectId}/models/${encodeURIComponent(modelId)}:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': BUILTIN.firebase.apiKey, 'X-Firebase-AppId': BUILTIN.firebase.appId, 'X-Firebase-AppCheck': token },
+            signal: ctl.signal,
+            body: JSON.stringify(body),
+          });
+        } else if (cfg.mode === 'proxy') {
           res = await fetch(cfg.proxyUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -184,7 +228,7 @@
         const parsed = responseJson ? parseJsonResponse(text) : text.trim();
         return returnMeta ? { text: parsed, thoughts, model: modelId } : parsed;
       } catch (err) {
-        if (err.name === 'AbortError') throw new Error('Gemini API 응답 시간이 초과되었습니다. 네트워크 상태를 확인해 주세요.');
+        if (err.name === 'AbortError') { const te = new Error('Gemini API 응답 시간이 초과되었습니다. 네트워크 상태를 확인해 주세요.'); te.status = 408; throw te; }
         if (err instanceof TypeError) throw new Error('네트워크 오류 또는 CORS 차단으로 Gemini API에 연결할 수 없습니다.');
         throw err;
       } finally {
@@ -200,6 +244,9 @@
         try { return await tryOnce(cfg.model, false); } catch (e2) { err = e2; }
       }
       // 2) 할당량(429) 또는 일시 오류(503) 시 경량 모델로 자동 폴백
+      if (cfg.mode === 'builtin' && [404, 408, 429, 500, 503].includes(err.status) && cfg.model !== BUILTIN.fallback) {
+        return await tryOnce(BUILTIN.fallback, false);
+      }
       if ((err.status === 429 || err.status === 503) && cfg.model !== 'gemini-3.5-flash-lite') {
         return await tryOnce('gemini-3.5-flash-lite', false);
       }
