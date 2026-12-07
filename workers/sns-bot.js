@@ -8,11 +8,12 @@
  *  - DELETE /ig/queue/<id> : 예약 취소
  *  - GET  /ig/status   : 연결 확인 (@계정명)
  *  - GET  /img/<id>.jpg: 인스타 서버가 가져갈 공개 이미지 (인스타 API는 공개 URL의 JPEG만 받음)
+ *  - POST /image       : AI 사진 만들기 (Workers AI FLUX, 무료 한도 안) — DMS [사진 만들기]·[영상 만들기]가 사용
  *  - POST /gemini      : (선택) Gemini 프록시 — GEMINI_API_KEY가 있으면 AI 설정의 프록시 주소로 사용 가능
  *  - scheduled()       : 10분마다 예약 확인·게시 + 인스타 토큰 자동 연장(60일 만료 방지)
  *
  * 설정 (Cloudflare 대시보드 → Workers & Pages → 이 Worker)
- *  1) Bindings → KV namespace 추가 → 변수 이름: SNS
+ *  1) Bindings → KV namespace 추가 → 변수 이름: SNS  /  Bindings → Workers AI 추가 → 변수 이름: AI
  *  2) Variables and Secrets (Secret)
  *       BOT_KEY  = DMS에서 입력할 봇 비밀번호 (직접 정한 긴 문자열)
  *       IG_TOKEN = Meta 개발자 앱에서 발급한 인스타그램 액세스 토큰
@@ -41,9 +42,14 @@ export default {
       }
       if (url.pathname === '/' && request.method === 'GET') return json({ ok: true, name: 'wooridoori-sns-bot' }, 200, cors);
 
+      // AI 사진 만들기 (우리두리 사이트에서만 허용 + IP당 하루 한도)
+      if (url.pathname === '/image' && request.method === 'POST') {
+        return await imageGen(request, env, cors);
+      }
+
       // (선택) Gemini 프록시 — 기존 gemini-proxy.js와 같은 요청 형식
       if ((url.pathname === '/gemini' || url.pathname === '/') && request.method === 'POST') {
-        return geminiProxy(request, env, cors);
+        return await geminiProxy(request, env, cors);
       }
 
       if (!url.pathname.startsWith('/ig/')) return json({ error: 'Not found' }, 404, cors);
@@ -244,6 +250,38 @@ function checkPost(body) {
   if (!images.length) throw new UserError('카드 이미지가 없습니다.');
   images.forEach((b) => { if (typeof b !== 'string' || !/^(data:image\/jpeg;base64,)?\/9j\//.test(b)) throw new UserError('이미지는 JPEG만 올릴 수 있습니다.'); });
   return { caption, images };
+}
+
+/* ---------------- AI 사진 (Workers AI FLUX) ---------------- */
+async function imageGen(request, env, cors) {
+  if (!env.AI) return json({ error: 'Workers AI 바인딩(AI)이 없습니다. Worker 설정 → Bindings → Workers AI(변수 이름 AI)를 추가하세요.' }, 500, cors);
+  const allowed = env.ALLOWED_ORIGIN || 'https://jake12733.github.io';
+  const origin = request.headers.get('Origin') || '';
+  if (origin !== allowed && request.headers.get('X-Bot-Key') !== env.BOT_KEY) return json({ error: '허용되지 않은 사이트입니다.' }, 403, cors);
+  if (env.SNS) {
+    const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+    const day = new Date().toISOString().slice(0, 10);
+    const key = `cap:${day}:${ip}`;
+    const n = Number(await env.SNS.get(key)) || 0;
+    if (n >= (Number(env.IMAGE_DAILY_PER_IP) || 80)) return json({ error: '오늘 사진 만들기 한도를 다 썼어요. 내일 다시 시도해 주세요.' }, 429, cors);
+    await env.SNS.put(key, String(n + 1), { expirationTtl: 90000 });
+  }
+  const b = await request.json().catch(() => ({}));
+  // 안전장치(서버에서도 한 번 더): 아동·노출 표현 제거, 성인·단정한 옷차림 고정
+  const UNSAFE = /\b(child(?:ren)?|kids?|boys?|girls?|bab(?:y|ies)|toddlers?|infants?|students?|pupils?|teen(?:ager)?s?|minors?|sons?|daughters?|nude|naked|nudity|bare|shirtless|topless|undress(?:ed)?|bath(?:ing)?|swim(?:suit|wear|ming)?|bikini|lingerie|underwear|sexy|sensual)\b/gi;
+  const raw = String(b.prompt || '').slice(0, 2000).replace(UNSAFE, 'adult');
+  if (!raw.trim()) return json({ error: '프롬프트가 비어 있습니다.' }, 400, cors);
+  const prompt = raw.includes('No children, no minors') ? raw : `${raw}. Only adults appear, fully clothed in modest everyday clothing, family-friendly, safe for work. No children, no minors, no nudity.`;
+  const model = env.IMAGE_MODEL || '@cf/black-forest-labs/flux-1-schnell';
+  let out;
+  try { out = await env.AI.run(model, { prompt, steps: Number(env.IMAGE_STEPS) || 6 }); }
+  catch (e) { return json({ error: `사진 AI 오류: ${e.message || e}` }, 502, cors); }
+  const b64 = out?.image || '';
+  if (!b64) return json({ error: '사진을 만들지 못했습니다.' }, 502, cors);
+  const s = atob(String(b64).replace(/^data:image\/\w+;base64,/, ''));
+  const bytes = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+  return new Response(bytes, { headers: { ...cors, 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' } });
 }
 
 /* ---------------- Gemini 프록시 (선택) ---------------- */

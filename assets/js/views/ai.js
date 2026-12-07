@@ -213,7 +213,7 @@
           ${m.sns ? `<div class="ai-res mt-s">
             ${m.sns.instagram?.caption ? `<div class="ai-row"><div><b>인스타그램 초안</b><p class="tiny mt-xs pre">${esc(m.sns.instagram.caption)}\n${esc((m.sns.instagram.hashtags || []).join(' '))}</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-pub="${idx}:instagram">${I('send', 'xs')} 인스타 자동 업로드</button><button type="button" class="btn sm ghost" data-chat-copy-ig="${idx}">복사</button></div></div>` : ''}
             ${m.sns.blog?.title ? `<div class="ai-row"><div><b>블로그 초안: ${esc(m.sns.blog.title)}</b><p class="tiny muted mt-xs">${esc(m.sns.blog.summary || '')}</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-pub="${idx}:blog">${I('send', 'xs')} 블로그 자동 업로드</button><button type="button" class="btn sm ghost" data-chat-copy-bl="${idx}">복사</button><a class="btn sm ghost" href="https://blog.naver.com/wooriduri1004" target="_blank" rel="noopener noreferrer">블로그 열기</a></div></div>` : ''}
-            <div class="ai-row"><div><b>사진 · 동영상 프롬프트</b><p class="tiny muted mt-xs">이 글에 어울리는 사진·영상을 Google Flow나 Gemini로 만들 수 있는 문장</p></div><div class="row gap-s wrap"><button type="button" class="btn sm ghost" data-chat-media="${idx}:photo">${WD.sns ? WD.sns.ICON_PHOTO : ''} 사진 프롬프트</button><button type="button" class="btn sm ghost" data-chat-media="${idx}:video">${WD.sns ? WD.sns.ICON_VIDEO : ''} 동영상 프롬프트</button></div></div>
+            <div class="ai-row"><div><b>사진 · 영상</b><p class="tiny muted mt-xs">AI 사진 만들기 · 자막·음악이 들어간 세로 릴스 영상 만들기 · 프롬프트 보기</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-make="${idx}:photo">${WD.sns ? WD.sns.ICON_PHOTO : ''} 사진 만들기</button><button type="button" class="btn sm primary" data-chat-make="${idx}:video">${WD.sns ? WD.sns.ICON_VIDEO : ''} 영상 만들기</button><button type="button" class="btn sm ghost" data-chat-media="${idx}:photo">${WD.sns ? WD.sns.ICON_PHOTO : ''} 사진 프롬프트</button><button type="button" class="btn sm ghost" data-chat-media="${idx}:video">${WD.sns ? WD.sns.ICON_VIDEO : ''} 동영상 프롬프트</button></div></div>
           </div>` : ''}
           ${m.autoDoc ? `<div class="ai-res mt-s"><div class="ai-row"><div><b>자동 제작 문서: ${esc(m.autoDoc.title)}</b><p class="tiny muted mt-xs">${esc(m.autoDoc.summary || '')}</p></div>${writable.length ? `<button type="button" class="btn sm primary" data-chat-regdoc="${idx}">${I('save', 'xs')} 문서함에 바로 등록</button>` : ''}</div></div>` : ''}
           ${m.role === 'model' ? `<div class="ai-msg-actions">
@@ -235,6 +235,13 @@
         const tmp = document.createElement('div'); tmp.innerHTML = bl.html || '';
         await copyText(`${bl.title || ''}\n\n${tmp.innerText || tmp.textContent || ''}`);
         WD.ui.toast('블로그 제목·본문을 복사했습니다.');
+      }));
+      logEl.querySelectorAll('[data-chat-make]').forEach((b) => b.addEventListener('click', () => {
+        const [idxStr, kind] = b.dataset.chatMake.split(':');
+        const msg = messages[+idxStr];
+        if (!msg?.sns || !WD.media) return;
+        const opt = { topic: (messages[+idxStr - 1]?.text || '').slice(0, 80), context: `${msg.sns.instagram?.caption || ''}\n${msg.sns.blog?.title || ''}`, slides: msg.sns.instagram?.slides || [], onUpdate: (mm) => { msg.sns.media = mm; saveChat(); } };
+        if (kind === 'photo') WD.media.openPhotoMaker(msg.sns.media || null, opt); else WD.media.openVideoMaker(msg.sns.media || null, opt);
       }));
       logEl.querySelectorAll('[data-chat-media]').forEach((b) => b.addEventListener('click', () => {
         const [idxStr, kind] = b.dataset.chatMedia.split(':');
@@ -516,12 +523,13 @@
           <div data-bl-body>${wait('블로그 글을 쓰고 있어요…')}</div>
         </section>` : ''}
         <section class="card sns-easy mb-s">
-          <div class="sns-step-head"><span class="sns-num alt">+</span><h2>사진 · 동영상도 만들고 싶다면</h2><span class="sns-done-tag hidden" data-t-md></span></div>
-          <p class="sns-hint">AI가 이 글에 어울리는 사진·동영상 만들기 문장(프롬프트)을 준비해요. 버튼을 누르고 [복사]해서 Google Flow나 Gemini에 붙여넣으면 됩니다.</p>
+          <div class="sns-step-head"><span class="sns-num alt">+</span><h2>사진 · 영상 만들기</h2><span class="sns-done-tag hidden" data-t-md></span></div>
+          <p class="sns-hint">버튼 한 번이면 AI가 이 글에 어울리는 <b>사진</b>을 만들고, 그 사진으로 자막·음악이 들어간 <b>세로 릴스 영상(MP4)</b>까지 만들어요.</p>
           <div class="sns-media-btns">
-            <button type="button" class="btn ghost sns-big sns-media" data-media="photo">${S.ICON_PHOTO} 사진 프롬프트</button>
-            <button type="button" class="btn ghost sns-big sns-media" data-media="video">${S.ICON_VIDEO} 동영상 프롬프트</button>
+            <button type="button" class="btn primary sns-big sns-make" data-make="photo">${S.ICON_PHOTO} 사진 만들기</button>
+            <button type="button" class="btn primary sns-big sns-make" data-make="video">${S.ICON_VIDEO} 영상 만들기</button>
           </div>
+          <p class="tiny muted mt-s">다른 AI 도구에서 직접 만들 문장만 필요하면: <a href="#" data-media="photo">사진 프롬프트</a> · <a href="#" data-media="video">동영상 프롬프트</a></p>
         </section>
       </div>`;
     };
@@ -680,7 +688,11 @@
       snsResEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
       let media = null;
       const mediaContext = () => `${req.topic}\n${req.keyPoints || ''}`;
-      snsResEl.querySelectorAll('[data-media]').forEach((b) => b.addEventListener('click', () => S.openMediaModal(b.dataset.media, media, { topic: req.topic, context: mediaContext(), onUpdate: (mm) => { media = mm; } })));
+      snsResEl.querySelectorAll('[data-media]').forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); S.openMediaModal(b.dataset.media, media, { topic: req.topic, context: mediaContext(), onUpdate: (mm) => { media = mm; } }); }));
+      snsResEl.querySelectorAll('[data-make]').forEach((b) => b.addEventListener('click', () => {
+        const opt = { topic: req.topic, context: mediaContext(), slides: snsSlides.slice(), onUpdate: (mm) => { media = mm; } };
+        if (b.dataset.make === 'photo') WD.media.openPhotoMaker(media, opt); else WD.media.openVideoMaker(media, opt);
+      }));
       const t0 = performance.now();
       const timerEl = snsResEl.querySelector('[data-timer] span');
       const tick = setInterval(() => { if (timerEl) timerEl.textContent = `${((performance.now() - t0) / 1000).toFixed(1)}초`; }, 100);

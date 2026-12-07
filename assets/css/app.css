@@ -1036,3 +1036,23 @@ button.launch { cursor: pointer; }
 @keyframes sns-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 .ai-caret { display: inline-block; width: 8px; height: 1.1em; margin-left: 2px; vertical-align: text-bottom; background: var(--g6); animation: ai-blink .9s steps(2) infinite; }
 @keyframes ai-blink { 50% { opacity: 0; } }
+
+/* ===== 사진 · 영상 만들기 ===== */
+.btn.sns-make .ico { width: 26px; height: 26px; }
+.mk { display: grid; gap: 14px; font-size: 16px; }
+.mk-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.mk-cell { margin: 0; display: grid; gap: 8px; }
+.mk-img { aspect-ratio: 4 / 5; border-radius: 14px; overflow: hidden; background: var(--g0); border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; }
+.mk-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mk-err { padding: 12px; color: var(--red); font-size: 14px; text-align: center; }
+.mk-cell figcaption { font-size: 14px; color: var(--ink2); line-height: 1.4; }
+.mk-foot { display: grid; gap: 8px; }
+.mk-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.mk-steps li { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-radius: 12px; border: 1px dashed var(--line); color: var(--muted); }
+.mk-steps li.now { border: 2px solid var(--g5); color: var(--ink); background: var(--g0); font-weight: 700; }
+.mk-steps li.done { border-style: solid; border-color: var(--g1); color: var(--g7); }
+.mk-steps li small { margin-left: auto; color: var(--g6); font-weight: 700; }
+.mk-video { display: grid; grid-template-columns: minmax(0, 300px) 1fr; gap: 18px; align-items: start; }
+.mk-video video { width: 100%; aspect-ratio: 9 / 16; border-radius: 16px; background: #000; }
+.mk-video-side { display: grid; gap: 10px; align-content: start; }
+@media (max-width: 900px) { .mk-grid { grid-template-columns: 1fr 1fr; } .mk-video { grid-template-columns: 1fr; } .mk-video video { max-width: 320px; margin: 0 auto; } }

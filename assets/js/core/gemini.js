@@ -593,7 +593,7 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     };
   }
 
-  const MEDIA_RULES = "\n- media.photos는 3개. 이 글에 넣을 사진을 AI 이미지 도구(Google Flow, Gemini, Midjourney 등)로 만들 수 있게 영어 프롬프트로 작성: 실제 사진 같은 자연스러운 실사(photorealistic, natural light), 등장인물은 모두 한국인(Korean), 장소·행동·구도·조명·렌즈·분위기를 구체적으로, 세로 4:5 비율, 이미지 안에 글자·로고·워터마크 없음(no text, no logo). 아이가 나오면 뒷모습·손 위주 또는 얼굴이 크게 드러나지 않는 구도로.\n- media.video는 인스타 릴스용 세로 9:16, 8초 내외 한 장면 영상 프롬프트(Google Flow/Veo용 영어): 장면, 카메라 움직임(slow dolly in 등), 조명, 분위기, 사운드 분위기까지. 실사, 한국인, 화면 속 글자 없음. scenes는 한국어로 초 단위 흐름, caption은 영상에 얹을 한국어 자막.";
+  const MEDIA_RULES = "\n- media.photos는 3개. 이 글에 넣을 사진을 AI 이미지 도구(Google Flow, Gemini, Midjourney 등)로 만들 수 있게 영어 프롬프트로 작성: 실제 사진 같은 자연스러운 실사(photorealistic, natural light), 사람이 나오면 모두 성인 한국인(Korean adults), 단정한 일상복(fully clothed), 장소·행동·구도·조명·렌즈·분위기를 구체적으로, 세로 4:5 비율, 이미지 안에 글자·로고·워터마크 없음(no text, no logo). 아이·학생 등 미성년자는 절대 등장시키지 말고(no children), 가능하면 사람 없이 공간·사물·교구·성인 손 위주로.\n- media.video는 인스타 릴스용 세로 9:16, 8초 내외 한 장면 영상 프롬프트(Google Flow/Veo용 영어): 장면, 카메라 움직임(slow dolly in 등), 조명, 분위기, 사운드 분위기까지. 실사, 성인 한국인만(no children), 단정한 옷차림, 화면 속 글자 없음. scenes는 한국어로 초 단위 흐름, caption은 영상에 얹을 한국어 자막.";
 
   /** 인스타 & 네이버 블로그 자동 글 작성 (요청한 부분만 만들어 빠르게) */
   async function generateSocialPost({ channel = 'all', topic = '', target = '', keyPoints = '', cta = '', tone = '따뜻하고 신뢰감 있는 협동조합 톤', withMedia = true }) {
