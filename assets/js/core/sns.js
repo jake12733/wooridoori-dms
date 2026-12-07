@@ -64,31 +64,38 @@
 
   function wrapLines(ctx, text, maxW) {
     const out = [];
+    let broken = false;
     String(text).split('\n').forEach((para) => {
-      const words = para.split(/(\s+)/);
       let line = '';
-      words.forEach((w) => {
-        if (!w) return;
-        const test = line + w;
-        if (ctx.measureText(test).width <= maxW || !line.trim()) {
-          if (ctx.measureText(test).width > maxW) { // 한 단어가 너무 길면 글자 단위로 자름
-            let cur = line;
-            for (const ch of w) { if (ctx.measureText(cur + ch).width > maxW && cur.trim()) { out.push(cur.trim()); cur = ch; } else cur += ch; }
-            line = cur;
-          } else line = test;
-        } else { out.push(line.trim()); line = w.trim(); }
+      const putWord = (w) => {
+        if (ctx.measureText(w).width <= maxW) { line = w; return; }
+        broken = true; // 한 단어가 너무 길면 글자 단위로 자름
+        let cur = '';
+        for (const ch of w) { if (cur && ctx.measureText(cur + ch).width > maxW) { out.push(cur); cur = ch; } else cur += ch; }
+        line = cur;
+      };
+      para.split(/\s+/).filter(Boolean).forEach((w) => {
+        if (!line) { putWord(w); return; }
+        const test = line + ' ' + w;
+        if (ctx.measureText(test).width <= maxW) line = test;
+        else { out.push(line); line = ''; putWord(w); }
       });
-      if (line.trim()) out.push(line.trim());
+      if (line) out.push(line);
     });
+    out.broken = broken;
     return out;
   }
   function fitText(ctx, text, { maxW, maxH, start, min, weight, lh = 1.32, maxLines = 8 }) {
-    for (let size = start; size >= min; size -= 4) {
-      ctx.font = `${weight} ${size}px Pretendard, 'Malgun Gothic', sans-serif`;
-      const lines = wrapLines(ctx, text, maxW);
-      if (lines.length <= maxLines && lines.length * size * lh <= maxH) return { size, lines, lh };
+    const font = (s) => `${weight} ${s}px Pretendard, 'Malgun Gothic', sans-serif`;
+    // 1차: 단어를 자르지 않고 들어가는 가장 큰 글씨 / 2차: 어쩔 수 없으면 글자 단위로 자름
+    for (const allowBreak of [false, true]) {
+      for (let size = start; size >= min; size -= 4) {
+        ctx.font = font(size);
+        const lines = wrapLines(ctx, text, maxW);
+        if ((allowBreak || !lines.broken) && lines.length <= maxLines && lines.length * size * lh <= maxH) return { size, lines, lh };
+      }
     }
-    ctx.font = `${weight} ${min}px Pretendard, 'Malgun Gothic', sans-serif`;
+    ctx.font = font(min);
     return { size: min, lines: wrapLines(ctx, text, maxW).slice(0, maxLines), lh };
   }
   function rr(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
@@ -130,7 +137,7 @@
       ctx.fillStyle = '#2f7d62'; ctx.beginPath(); ctx.arc(PAD + 52, 196, 52, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = '#fff'; ctx.font = `800 44px Pretendard, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(String(idx).padStart(2, '0'), PAD + 52, 198); ctx.textAlign = 'left';
-      const f = fitText(ctx, text, { maxW: W - PAD * 2 - 40, maxH: 760, start: 76, min: 44, weight: 700, lh: 1.42, maxLines: 9 });
+      const f = fitText(ctx, text, { maxW: W - PAD * 2 - 40, maxH: 760, start: 88, min: 46, weight: 700, lh: 1.42, maxLines: 9 });
       const blockH = f.lines.length * f.size * f.lh;
       let y = Math.max(320, (H - blockH) / 2 + 30);
       ctx.fillStyle = '#1d2a26'; ctx.textBaseline = 'top';
@@ -212,6 +219,19 @@
     WD.ui.toast('② 본문을 서식 그대로 복사했고 블로그 글쓰기 창을 열었습니다. 본문 칸에 Ctrl+V → [발행]만 누르세요.');
   }
 
+  /* 쉬운 화면용: ① 제목 복사 + 글쓰기 열기 → ② 본문만 복사 */
+  async function blogOpenWithTitle(title) {
+    await copyPlain(String(title || ''));
+    window.open(blogWriteUrl(), '_blank', 'noopener');
+    WD.ui.toast('제목을 복사했어요. 블로그 제목 칸을 누르고 Ctrl+V 하세요.');
+  }
+  async function blogCopyBody({ html = '', tags = [] }) {
+    const full = blogBodyHtml({ html, tags });
+    const tmp = document.createElement('div'); tmp.innerHTML = full;
+    await copyRich(full, tmp.innerText || tmp.textContent || '');
+    WD.ui.toast('본문을 복사했어요. 블로그 본문 칸을 누르고 Ctrl+V → [발행]');
+  }
+
   const blogDrafts = {
     list() { try { return JSON.parse(localStorage.getItem(BLOG_KEY) || '[]'); } catch (e) { return []; } },
     save(list) { localStorage.setItem(BLOG_KEY, JSON.stringify(list.slice(0, 60))); },
@@ -279,6 +299,6 @@
   WD.sns = {
     IG_HANDLE, BLOG_ID, getBot, saveBot, botReady, cleanCaption, cleanSlide, renderCards,
     status, publishNow, schedule, queue, cancel,
-    blogWriteUrl, blogCopyTitle, blogCopyBodyAndOpen, copyRich, copyPlain, blogDrafts, publishDraft, openSettings,
+    blogWriteUrl, blogCopyTitle, blogCopyBodyAndOpen, blogOpenWithTitle, blogCopyBody, copyRich, copyPlain, blogDrafts, publishDraft, openSettings,
   };
 })();

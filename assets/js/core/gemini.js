@@ -554,7 +554,8 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
 - slides는 4~6장. 카드 이미지에 그대로 들어가므로 "1장:" 같은 번호·마크다운 없이 문구만, 짧고 읽기 쉽게.
 - hashtags는 15개 이내, caption은 1,500자 이내.
 - blog.html은 소제목 3개 이상, 1,500자 안팎의 직접 쓴 듯한 글. 과장·허위 사실(가격·일정 등 주어지지 않은 숫자)을 지어내지 말 것.
-- 아동 개인정보(이름·학교 등)는 쓰지 말 것.`;
+- 아동 개인정보(이름·학교 등)는 쓰지 말 것.
+- 오늘은 ${WD.ymd ? WD.ymd() : new Date().toISOString().slice(0, 10)}입니다. 연도·날짜는 이 기준으로만 쓰고, 확실하지 않으면 연도를 쓰지 말 것.`;
 
     const res = await call({ prompt, systemInstruction, responseJson: true, task: 'social_post', timeoutMs: 60000 });
     return {

@@ -121,51 +121,55 @@
         </div>
       </section>
 
-      <!-- 3. 인스타 · 블로그: 키워드 → AI 작성 → 인스타 자동 게시/예약 · 블로그 반자동 -->
-      <section class="ai-panel ${tab === 'sns' ? '' : 'hidden'}" data-ai-pane="sns">
-        <div class="card mb-s">
-          <div class="card-head"><h3>${I('sparkles')} 키워드 하나로 인스타 · 블로그 글 만들기</h3>${snsTop ? `<button type="button" class="tag sns-bot-tag" data-bot-tag>봇 확인 중</button>` : ''}</div>
+      <!-- 3. 인스타 · 블로그: 어르신도 쓰는 쉬운 화면 (① 쓰기 → ② 딸깍 올리기) + 더 많은 기능(예약·일괄) -->
+      <section class="ai-panel sns-simple ${tab === 'sns' ? '' : 'hidden'}" data-ai-pane="sns">
+        <div class="card sns-easy mb-s">
+          <div class="sns-step-head"><span class="sns-num">1</span><h2>무엇을 알리고 싶으세요?</h2>${snsTop ? `<button type="button" class="sns-conn" data-bot-tag>인스타 연결 확인 중…</button>` : ''}</div>
           <form id="ai-sns-form">
-            <div class="sns-kw-row">
-              <input name="topic" class="sns-kw" required placeholder="키워드 입력  예) 겨울방학 미술 특강 모집">
-              <select name="channel" aria-label="채널">
-                <option value="all">인스타 + 블로그</option>
-                <option value="instagram">인스타만</option>
-                <option value="blog">블로그만</option>
-              </select>
-              <button type="submit" class="btn primary" id="ai-sns-btn">${I('sparkles')} AI 자동 작성</button>
+            <input name="topic" class="sns-kw" required autocomplete="off" placeholder="여기에 짧게 적어 주세요  예) 겨울방학 미술 특강 모집">
+            <div class="sns-chips" aria-label="예시">
+              ${['겨울방학 특강 모집', '행사 안내', '수업 모습 소개', '감사 인사', '신규 회원 모집'].map((c) => `<button type="button" class="sns-chip" data-chip="${c}">${c}</button>`).join('')}
             </div>
-            <details class="mt-s"><summary class="tiny muted">자세히 설정 (선택)</summary>
+            <button type="submit" class="btn primary sns-big" id="ai-sns-btn">${I('sparkles')} 글 만들기</button>
+            <details class="sns-opts"><summary>자세히 설정 (안 해도 됩니다)</summary>
               <div class="grid2 mt-s">
-                <label class="fld"><span>타겟 독자</span><input name="target" placeholder="예) 초등학생 학부모, 지역 주민"></label>
-                <label class="fld"><span>문체 / 톤</span><input name="tone" value="따뜻하고 신뢰감 있는 협동조합 톤"></label>
-                <label class="fld"><span>꼭 들어갈 내용</span><input name="keyPoints" placeholder="일정, 장소, 혜택 등"></label>
-                <label class="fld"><span>행동 유도 (CTA)</span><input name="cta" placeholder="예) 프로필 링크 및 전화 문의 031-000-0000"></label>
+                <label class="fld"><span>어디에 올릴 글</span><select name="channel">
+                  <option value="all">인스타 + 블로그</option>
+                  <option value="instagram">인스타만</option>
+                  <option value="blog">블로그만</option>
+                </select></label>
+                <label class="fld"><span>읽을 사람</span><input name="target" placeholder="예) 초등학생 학부모, 지역 주민"></label>
+                <label class="fld"><span>꼭 들어갈 내용</span><input name="keyPoints" placeholder="날짜, 장소, 혜택 등"></label>
+                <label class="fld"><span>문의 방법</span><input name="cta" placeholder="예) 전화 031-000-0000"></label>
+                <label class="fld full"><span>말투</span><input name="tone" value="따뜻하고 신뢰감 있는 협동조합 톤"></label>
               </div>
             </details>
           </form>
         </div>
         <div id="ai-sns-result"></div>
         ${snsTop ? `
-        <div class="card mb-s">
-          <div class="card-head"><h3>${I('calendar')} 키워드 예약 자동 업로드</h3><span class="tiny muted">키워드만 넣어 두면 정해진 날짜·시각에 인스타에 자동으로 올라갑니다 (PC를 꺼도 됨)</span></div>
-          <div class="grid2">
-            <label class="fld full"><span>키워드 목록 (한 줄에 하나, 최대 14개)</span><textarea rows="4" data-b-kws placeholder="겨울방학 미술 특강 모집&#10;학부모 상담 주간 안내&#10;우리두리 연말 나눔 행사"></textarea></label>
-            <label class="fld"><span>첫 업로드 날짜</span><input type="date" data-b-date value="${tomorrowYmd}"></label>
-            <label class="fld"><span>업로드 시각</span><input type="time" data-b-time value="10:00"></label>
-            <label class="fld"><span>간격</span><select data-b-every><option value="1">매일</option><option value="2">2일마다</option><option value="3">3일마다</option><option value="7" selected>매주 같은 요일</option></select></label>
-            <label class="fld"><span>블로그 원고</span><select data-b-blog><option value="1" selected>같이 만들어 [블로그 발행 대기]에 저장</option><option value="0">인스타만</option></select></label>
+        <details class="card sns-adv" data-adv>
+          <summary><b>${I('cog', 'xs')} 더 많은 기능</b><span class="tiny muted">예약해서 올리기 · 여러 개 한 번에 · 올린 기록 · 블로그 대기 목록</span></summary>
+          <div class="card mb-s mt-s">
+            <div class="card-head"><h3>${I('calendar')} 키워드 예약 자동 업로드</h3><span class="tiny muted">키워드만 넣어 두면 정해진 날짜·시각에 인스타에 자동으로 올라갑니다 (PC를 꺼도 됨)</span></div>
+            <div class="grid2">
+              <label class="fld full"><span>키워드 목록 (한 줄에 하나, 최대 14개)</span><textarea rows="4" data-b-kws placeholder="겨울방학 미술 특강 모집&#10;학부모 상담 주간 안내&#10;우리두리 연말 나눔 행사"></textarea></label>
+              <label class="fld"><span>첫 업로드 날짜</span><input type="date" data-b-date value="${tomorrowYmd}"></label>
+              <label class="fld"><span>업로드 시각</span><input type="time" data-b-time value="10:00"></label>
+              <label class="fld"><span>간격</span><select data-b-every><option value="1">매일</option><option value="2">2일마다</option><option value="3">3일마다</option><option value="7" selected>매주 같은 요일</option></select></label>
+              <label class="fld"><span>블로그 원고</span><select data-b-blog><option value="1" selected>같이 만들어 [블로그 발행 대기]에 저장</option><option value="0">인스타만</option></select></label>
+            </div>
+            <div class="row gap-s wrap center"><button type="button" class="btn primary" data-b-run>${I('calendar')} 한 번에 만들어 예약하기</button><span class="tiny muted" data-b-prog></span></div>
           </div>
-          <div class="row gap-s wrap center"><button type="button" class="btn primary" data-b-run>${I('calendar')} 한 번에 만들어 예약하기</button><span class="tiny muted" data-b-prog></span></div>
-        </div>
-        <div class="card mb-s">
-          <div class="card-head"><h3>${I('clock')} 인스타 예약 · 업로드 현황</h3><button type="button" class="btn sm ghost" data-q-refresh>${I('refresh', 'xs')} 새로고침</button></div>
-          <div data-q-list><p class="muted tiny">불러오는 중…</p></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h3>${I('doc')} 블로그 발행 대기</h3><span class="tiny muted">네이버는 자동 게시가 막혀 있어 ① 제목 복사 → ② 본문 복사 + 글쓰기 열기 → [발행]만 누르면 됩니다</span></div>
-          <div data-bq-list></div>
-        </div>` : `<div class="alert alert-info slim">${I('info')}<span>인스타 자동 게시·예약은 대표·관리자만 할 수 있습니다. 만든 글은 복사해서 쓰거나 문서함에 저장하세요.</span></div>`}
+          <div class="card mb-s">
+            <div class="card-head"><h3>${I('clock')} 인스타 예약 · 올린 기록</h3><button type="button" class="btn sm ghost" data-q-refresh>${I('refresh', 'xs')} 새로고침</button></div>
+            <div data-q-list><p class="muted tiny">불러오는 중…</p></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>${I('doc')} 블로그 발행 대기</h3><span class="tiny muted">① 제목 복사 → ② 본문 복사 + 글쓰기 열기 → [발행]</span></div>
+            <div data-bq-list></div>
+          </div>
+        </details>` : `<div class="alert alert-info slim">${I('info')}<span>인스타 올리기는 대표·관리자만 할 수 있습니다. 만든 글은 복사해서 쓰거나 문서함에 저장하세요.</span></div>`}
       </section>
     </div>`;
 
@@ -396,15 +400,15 @@
       .replace(/(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"');
     const openBotSettings = () => S.openSettings(() => { refreshBot(); loadQueue(); });
 
-    /* 봇 상태 배지 */
+    /* 인스타 연결 상태 (쉬운 말로) */
     const botTag = el.querySelector('[data-bot-tag]');
     const refreshBot = async () => {
       if (!botTag) return;
       botTag.title = '';
-      if (!S.botReady()) { botTag.textContent = '인스타 봇 미연결 · 설정하기'; botTag.className = 'tag lock sns-bot-tag'; return; }
-      botTag.textContent = '봇 확인 중'; botTag.className = 'tag sns-bot-tag';
-      try { const s = await S.status(); botTag.textContent = `인스타 연결됨 · @${s.username}`; botTag.className = 'tag ok sns-bot-tag'; }
-      catch (e) { botTag.textContent = '인스타 봇 오류 · 설정 확인'; botTag.className = 'tag lock sns-bot-tag'; botTag.title = e.message; }
+      if (!S.botReady()) { botTag.innerHTML = `${I('alert', 'xs')} 인스타 연결 전 (설정)`; botTag.className = 'sns-conn off'; return; }
+      botTag.textContent = '인스타 연결 확인 중…'; botTag.className = 'sns-conn';
+      try { const s = await S.status(); botTag.innerHTML = `${I('check', 'xs')} 인스타 연결됨 · @${esc(s.username)}`; botTag.className = 'sns-conn on'; }
+      catch (e) { botTag.innerHTML = `${I('alert', 'xs')} 인스타 연결 확인 필요`; botTag.className = 'sns-conn off'; botTag.title = e.message; }
     };
     botTag?.addEventListener('click', openBotSettings);
 
@@ -488,39 +492,51 @@
       snsCards = [];
       const igFullText = S.cleanCaption(`${ig.caption || ''}\n\n${(ig.hashtags || []).join(' ')}`);
       const defAt = new Date(Date.now() + 86400000); defAt.setHours(10, 0, 0, 0);
-      snsResEl.innerHTML = `<div class="${showInsta && showBlog ? 'grid2' : ''} mb-s sns-result">
-        ${showInsta ? `<section class="card">
-          <div class="card-head"><h3>${I('megaphone')} 인스타그램</h3><span class="tag">카드뉴스 ${snsSlides.length}장</span></div>
+      const num = (k) => `<span class="sns-num">${k}</span>`;
+      snsResEl.innerHTML = `<div class="sns-result">
+        ${showInsta ? `<section class="card sns-easy mb-s">
+          <div class="sns-step-head">${num(2)}<h2>인스타그램에 올리기</h2></div>
+          <p class="sns-hint">이렇게 만들었어요. 카드를 누르면 크게 보입니다.</p>
           <div class="sns-cards" data-cards></div>
-          <details class="mb-s"><summary class="tiny muted">카드 문구 고치기</summary>
-            ${snsSlides.map((s, i) => `<label class="fld"><span>${i + 1}장</span><textarea rows="2" data-slide="${i}">${esc(s)}</textarea></label>`).join('')}
+          <details class="sns-opts"><summary>글 내용 보기 · 고치기</summary>
+            <label class="fld mt-s"><span>인스타 글 (해시태그 포함)</span><textarea rows="7" id="sns-ig-text">${esc(igFullText)}</textarea></label>
+            ${snsSlides.map((s, i) => `<label class="fld"><span>카드 ${i + 1}장 문구</span><textarea rows="2" data-slide="${i}">${esc(s)}</textarea></label>`).join('')}
             <button type="button" class="btn sm ghost" data-redraw>${I('refresh', 'xs')} 카드 다시 그리기</button>
           </details>
-          <label class="fld"><span>본문 + 해시태그</span><textarea rows="7" id="sns-ig-text">${esc(igFullText)}</textarea></label>
-          ${snsTop ? `<div class="sns-pub">
-            <button type="button" class="btn primary" data-ig-now>${I('send')} 지금 인스타에 올리기</button>
-            <span class="sns-or">또는</span>
-            <input type="datetime-local" data-ig-at value="${localInput(defAt)}" aria-label="예약 시각">
-            <button type="button" class="btn ghost" data-ig-sched>${I('calendar', 'xs')} 예약</button>
-          </div>` : ''}
-          <div class="row gap-s wrap mt-s">
-            <button type="button" class="btn ghost sm" data-copy-ig>본문 복사</button>
-            ${snsTop ? `<button type="button" class="btn ghost sm" data-save-cards>${I('download', 'xs')} 카드 이미지 저장</button>` : ''}
-            <a class="btn ghost sm" href="https://www.instagram.com/wooriduri.center/" target="_blank" rel="noopener noreferrer">인스타 열기</a>
-          </div>
+          ${snsTop ? `<button type="button" class="btn primary sns-big sns-go" data-ig-now>${I('send')} 인스타에 올리기</button>
+          <div class="sns-done-box hidden" data-ig-done></div>` : ''}
+          <div class="sns-sub-actions"><button type="button" class="btn ghost sns-mid" data-regen>${I('refresh', 'xs')} 마음에 안 들면 다시 만들기</button></div>
+          <details class="sns-opts"><summary>더보기 (시간 정해서 올리기 · 복사 · 이미지 저장)</summary>
+            ${snsTop ? `<div class="sns-pub mt-s"><span>이 시간에 자동으로 올리기</span>
+              <input type="datetime-local" data-ig-at value="${localInput(defAt)}" aria-label="예약 시각">
+              <button type="button" class="btn ghost" data-ig-sched>${I('calendar', 'xs')} 예약</button></div>` : ''}
+            <div class="row gap-s wrap mt-s">
+              <button type="button" class="btn ghost sm" data-copy-ig>글 복사</button>
+              ${snsTop ? `<button type="button" class="btn ghost sm" data-save-cards>${I('download', 'xs')} 카드 이미지 저장</button>` : ''}
+              <a class="btn ghost sm" href="https://www.instagram.com/wooriduri.center/" target="_blank" rel="noopener noreferrer">인스타 열기</a>
+            </div>
+          </details>
         </section>` : ''}
-        ${showBlog ? `<section class="card">
-          <div class="card-head"><h3>${I('doc')} 네이버 블로그</h3><span class="tag">반자동 · 발행만 클릭</span></div>
-          <label class="fld"><span>제목</span><input id="sns-bl-title" value="${esc(bl.title || '')}"></label>
-          <div class="tag-list mb-s">${(bl.tags || []).map((t) => `<span class="tag-chip">#${esc(t)}</span>`).join('')}</div>
-          <div class="ai-draft-preview" style="max-height:300px">${blHtml}</div>
+        ${showBlog ? `<section class="card sns-easy mb-s">
+          <div class="sns-step-head">${num(showInsta ? 3 : 2)}<h2>네이버 블로그에 올리기</h2></div>
+          <p class="sns-hint">제목: <b data-bl-title-view>${esc(bl.title || topic)}</b></p>
+          <details class="sns-opts"><summary>블로그 글 미리보기 · 제목 고치기</summary>
+            <label class="fld mt-s"><span>제목</span><input id="sns-bl-title" value="${esc(bl.title || topic)}"></label>
+            <div class="ai-draft-preview" style="max-height:320px">${blHtml}</div>
+          </details>
+          <ol class="sns-blog-steps">
+            <li data-bstep="1" class="now"><button type="button" class="btn primary sns-big" data-bl-a>① 제목 복사하고 블로그 열기</button>
+              <p class="sns-hint">새 창이 열리면 <b>제목 칸</b>을 누르고 <kbd>Ctrl</kbd> + <kbd>V</kbd> (붙여넣기)</p></li>
+            <li data-bstep="2"><button type="button" class="btn primary sns-big" data-bl-b>② 본문 복사하기</button>
+              <p class="sns-hint">블로그 창의 <b>본문 칸</b>을 누르고 <kbd>Ctrl</kbd> + <kbd>V</kbd> → 오른쪽 위 <b>[발행]</b> 누르기</p></li>
+            <li data-bstep="3"><button type="button" class="btn ghost sns-mid" data-bl-c>${I('check')} 다 올렸어요</button></li>
+          </ol>
+          <div class="sns-done-box hidden" data-bl-done></div>
           <div class="row gap-s wrap mt-s">
-            <button type="button" class="btn ghost sm" data-bl-title>① 제목 복사</button>
-            <button type="button" class="btn primary sm" data-bl-body>${I('send', 'xs')} ② 본문 복사 + 글쓰기 열기</button>
-            ${snsTop ? `<button type="button" class="btn ghost sm" data-bl-queue>발행 대기에 저장</button>` : ''}
+            ${snsTop ? `<button type="button" class="btn ghost sm" data-bl-queue>나중에 올리기 (대기 목록에 저장)</button>` : ''}
             ${writable.length ? `<button type="button" class="btn ghost sm" data-save-bl>${I('doc', 'xs')} 문서함 저장</button>` : ''}
           </div>
-          <p class="tiny muted mt-s">네이버는 외부 프로그램의 자동 게시를 막고 있어(2020년 글쓰기 API 종료) 마지막 [발행]만 직접 눌러 주세요.</p>
+          <p class="tiny muted mt-s">네이버는 자동 올리기를 막아 두어(2020년 글쓰기 API 종료) 붙여넣기와 [발행]만 직접 해 주세요.</p>
         </section>` : ''}
       </div>`;
 
@@ -530,7 +546,8 @@
         snsSlides = [...snsResEl.querySelectorAll('[data-slide]')].map((t) => t.value.trim()).filter(Boolean);
         drawCards();
       });
-      q('[data-copy-ig]')?.addEventListener('click', async () => { await copyText(q('#sns-ig-text').value); WD.ui.toast('인스타 본문·해시태그를 복사했습니다.'); });
+      q('[data-regen]')?.addEventListener('click', () => { if (lastReq) runGenerate(lastReq); });
+      q('[data-copy-ig]')?.addEventListener('click', async () => { await copyText(q('#sns-ig-text').value); WD.ui.toast('인스타 글을 복사했습니다.'); });
       q('[data-save-cards]')?.addEventListener('click', () => WD.sec.exportDoc({ type: 'sns', title: `인스타 카드_${topic}` }, 'JPG', async () => {
         if (!snsCards.length) throw new Error('카드 이미지를 아직 만드는 중입니다.');
         for (let i = 0; i < snsCards.length; i++) {
@@ -539,33 +556,34 @@
           await new Promise((r) => setTimeout(r, 300));
         }
       }));
-      const needCards = () => { if (!snsCards.length) throw new Error('카드 이미지를 아직 만드는 중입니다. 잠시 후 다시 눌러 주세요.'); };
+
+      /* 딸깍 한 번으로 인스타 게시 (확인창 없음 — 위에 보이는 카드 그대로 올라감) */
       q('[data-ig-now]')?.addEventListener('click', async (e) => {
         const b = e.currentTarget;
+        if (!S.botReady()) { WD.ui.toast('인스타 연결이 아직 안 되어 있어요. 관리자에게 연결을 부탁해 주세요.', 'error'); openBotSettings(); return; }
+        if (!snsCards.length) { WD.ui.toast('카드를 만드는 중이에요. 잠깐만 기다렸다가 다시 눌러 주세요.'); return; }
+        b.disabled = true; b.innerHTML = `${I('refresh', 'spin')} 올리는 중이에요… (최대 1분)`;
         try {
-          needCards();
-          if (!S.botReady()) { WD.ui.toast('먼저 인스타 봇을 연결해 주세요.', 'error'); openBotSettings(); return; }
-          if (!(await WD.ui.confirm('인스타그램에 바로 올릴까요?', `카드 ${snsCards.length}장과 본문이 ${S.IG_HANDLE}에 바로 게시됩니다.`, { okText: '지금 올리기' }))) return;
-          b.disabled = true; b.innerHTML = `${I('refresh', 'spin')} 올리는 중… (최대 1분)`;
-          const r = await S.publishNow({ caption: q('#sns-ig-text').value, cards: snsCards, keyword: topic });
-          b.innerHTML = `${I('check')} 게시 완료`;
-          WD.ui.toast('인스타그램에 게시했습니다!');
-          if (r.permalink) b.insertAdjacentHTML('afterend', ` <a class="btn ghost" href="${esc(r.permalink)}" target="_blank" rel="noopener noreferrer">인스타에서 보기</a>`);
+          const r = await S.publishNow({ caption: q('#sns-ig-text')?.value || igFullText, cards: snsCards, keyword: topic });
+          b.classList.add('hidden');
+          const done = q('[data-ig-done]');
+          done.classList.remove('hidden');
+          done.innerHTML = `<div class="sns-done-big">${I('check')} 인스타에 올라갔어요!</div>${r.permalink ? `<a class="btn ghost sns-mid" href="${esc(r.permalink)}" target="_blank" rel="noopener noreferrer">인스타에서 보기</a>` : ''}`;
           loadQueue();
         } catch (err) {
           WD.ui.toast(err.message, 'error'); if (err.needSetup) openBotSettings();
-          b.disabled = false; b.innerHTML = `${I('send')} 지금 인스타에 올리기`;
+          b.disabled = false; b.innerHTML = `${I('send')} 다시 올려 보기`;
         }
       });
       q('[data-ig-sched]')?.addEventListener('click', async (e) => {
         const b = e.currentTarget;
         try {
-          needCards();
-          if (!S.botReady()) { WD.ui.toast('먼저 인스타 봇을 연결해 주세요.', 'error'); openBotSettings(); return; }
+          if (!snsCards.length) throw new Error('카드를 만드는 중이에요. 잠깐만 기다렸다가 다시 눌러 주세요.');
+          if (!S.botReady()) { WD.ui.toast('인스타 연결이 아직 안 되어 있어요.', 'error'); openBotSettings(); return; }
           const at = q('[data-ig-at]').value;
           b.disabled = true;
-          await S.schedule({ at, caption: q('#sns-ig-text').value, cards: snsCards, keyword: topic });
-          WD.ui.toast(`${fmtAt(new Date(at).toISOString())}에 자동으로 올라가도록 예약했습니다.`);
+          await S.schedule({ at, caption: q('#sns-ig-text')?.value || igFullText, cards: snsCards, keyword: topic });
+          WD.ui.toast(`${fmtAt(new Date(at).toISOString())}에 자동으로 올라가도록 예약했어요.`);
           b.innerHTML = `${I('check', 'xs')} 예약됨`;
           loadQueue();
         } catch (err) {
@@ -573,16 +591,30 @@
           b.disabled = false;
         }
       });
-      q('[data-bl-title]')?.addEventListener('click', () => S.blogCopyTitle(q('#sns-bl-title').value));
-      q('[data-bl-body]')?.addEventListener('click', () => S.blogCopyBodyAndOpen({ html: blHtml, tags: bl.tags || [] }));
+
+      /* 블로그: ① 제목 복사 + 열기 → ② 본문 복사 → ③ 완료 */
+      const blTitle = () => (q('#sns-bl-title')?.value || '').trim() || bl.title || topic;
+      q('#sns-bl-title')?.addEventListener('input', () => { const v = q('[data-bl-title-view]'); if (v) v.textContent = blTitle(); });
+      const setStep = (k) => snsResEl.querySelectorAll('[data-bstep]').forEach((li) => {
+        const s = +li.dataset.bstep; li.classList.toggle('now', s === k); li.classList.toggle('done', s < k);
+      });
+      q('[data-bl-a]')?.addEventListener('click', async () => { await S.blogOpenWithTitle(blTitle()); setStep(2); });
+      q('[data-bl-b]')?.addEventListener('click', async () => { await S.blogCopyBody({ html: blHtml, tags: bl.tags || [] }); setStep(3); });
+      q('[data-bl-c]')?.addEventListener('click', () => {
+        setStep(4);
+        const d = q('[data-bl-done]'); d.classList.remove('hidden');
+        d.innerHTML = `<div class="sns-done-big">${I('check')} 수고하셨어요! 블로그에 올라갔어요</div>`;
+        if (snsTop) S.blogDrafts.add({ keyword: topic, title: blTitle(), html: blHtml, tags: bl.tags || [], plannedAt: '', done: true, doneAt: new Date().toISOString() });
+        renderBlogQ();
+      });
       q('[data-bl-queue]')?.addEventListener('click', (e) => {
-        S.blogDrafts.add({ keyword: topic, title: q('#sns-bl-title').value.trim() || topic, html: blHtml, tags: bl.tags || [], plannedAt: '' });
+        S.blogDrafts.add({ keyword: topic, title: blTitle(), html: blHtml, tags: bl.tags || [], plannedAt: '' });
         e.currentTarget.disabled = true; e.currentTarget.textContent = '대기 목록에 저장됨';
-        renderBlogQ(); WD.ui.toast('블로그 발행 대기에 저장했습니다.');
+        renderBlogQ(); WD.ui.toast('블로그 대기 목록에 저장했어요. [더 많은 기능]에서 볼 수 있어요.');
       });
       q('[data-save-bl]')?.addEventListener('click', () => {
         const d = WD.wf.createDoc({
-          title: q('#sns-bl-title').value.trim() || '블로그 원고', kind: 'doc', folderId: writable[0].id, content: blHtml || '<p></p>',
+          title: blTitle() || '블로그 원고', kind: 'doc', folderId: writable[0].id, content: blHtml || '<p></p>',
           docDate: today, memo: bl.summary || '', tags: ['블로그', ...(bl.tags || [])], note: '우리두리 AI 블로그 자동 작성',
         });
         WD.ui.toast('블로그 원고를 문서함에 저장했습니다.');
@@ -590,23 +622,33 @@
       });
     };
 
-    snsForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(snsForm);
-      const channel = fd.get('channel');
-      const topic = String(fd.get('topic') || '').trim();
-      if (!topic) return;
+    /* 글 만들기 */
+    let lastReq = null;
+    const runGenerate = async (req) => {
+      lastReq = req;
       snsBtn.disabled = true;
-      snsResEl.innerHTML = `<div class="card mb-s"><div class="ai-loading">${I('refresh', 'spin')} <span>"${esc(topic)}" 인스타 · 블로그 글을 AI가 쓰고 있습니다… (20~40초)</span></div></div>`;
+      snsResEl.innerHTML = `<div class="card sns-easy mb-s"><div class="ai-loading sns-wait">${I('refresh', 'spin')} <span>"${esc(req.topic)}" 글을 쓰고 있어요… 30초쯤 걸려요</span></div></div>`;
+      snsResEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
       try {
-        const res = await WD.gemini.generateSocialPost({ channel, topic, target: fd.get('target'), keyPoints: fd.get('keyPoints'), cta: fd.get('cta'), tone: fd.get('tone') });
-        renderSnsResult(channel, res, topic);
+        const res = await WD.gemini.generateSocialPost(req);
+        renderSnsResult(req.channel, res, req.topic);
       } catch (err) {
         snsResEl.innerHTML = `<div class="alert alert-danger mb-s">${I('alert')}<span>${esc(err.message)}</span></div>`;
         if (err.isConfigError) WD.gemini.openSettingsModal(refreshStatus);
       } finally {
         snsBtn.disabled = false;
       }
+    };
+    snsForm.querySelectorAll('[data-chip]').forEach((c) => c.addEventListener('click', () => {
+      const inp = snsForm.querySelector('[name="topic"]');
+      inp.value = c.dataset.chip + ' '; inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
+    }));
+    snsForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const fd = new FormData(snsForm);
+      const topic = String(fd.get('topic') || '').trim();
+      if (!topic) return;
+      runGenerate({ channel: fd.get('channel') || 'all', topic, target: fd.get('target'), keyPoints: fd.get('keyPoints'), cta: fd.get('cta'), tone: fd.get('tone') });
     });
 
     /* 키워드 예약 자동 업로드 (일괄) */
