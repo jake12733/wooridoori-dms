@@ -520,6 +520,8 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     };
   }
 
+  const MEDIA_RULES = "\n- media.photos는 3개. 이 글에 넣을 사진을 AI 이미지 도구(Google Flow, Gemini, Midjourney 등)로 만들 수 있게 영어 프롬프트로 작성: 실제 사진 같은 자연스러운 실사(photorealistic, natural light), 등장인물은 모두 한국인(Korean), 장소·행동·구도·조명·렌즈·분위기를 구체적으로, 세로 4:5 비율, 이미지 안에 글자·로고·워터마크 없음(no text, no logo). 아이가 나오면 뒷모습·손 위주 또는 얼굴이 크게 드러나지 않는 구도로.\n- media.video는 인스타 릴스용 세로 9:16, 8초 내외 한 장면 영상 프롬프트(Google Flow/Veo용 영어): 장면, 카메라 움직임(slow dolly in 등), 조명, 분위기, 사운드 분위기까지. 실사, 한국인, 화면 속 글자 없음. scenes는 한국어로 초 단위 흐름, caption은 영상에 얹을 한국어 자막.";
+
   /** 인스타 & 네이버 블로그 자동 글 작성 */
   async function generateSocialPost({ channel = 'all', topic = '', target = '', keyPoints = '', cta = '', tone = '따뜻하고 신뢰감 있는 협동조합 톤' }) {
     if (!String(topic || '').trim() && !String(keyPoints || '').trim()) {
@@ -547,6 +549,18 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     "summary": "글 요약 2문장",
     "tags": ["키워드1", "키워드2", "키워드3"],
     "html": "<h2>소제목</h2><p>가독성 좋은 블로그 본문 단락...</p><ul><li>...</li></ul> (완성형 HTML)"
+  },
+  "media": {
+    "photos": [
+      { "title": "어떤 사진인지 한국어 한 줄", "prompt": "English image prompt" }
+    ],
+    "video": {
+      "title": "영상 콘셉트 한국어 한 줄",
+      "duration": "8초",
+      "scenes": ["0~3초: 장면 설명(한국어)", "3~6초: ...", "6~8초: ..."],
+      "caption": "영상 위에 넣을 짧은 한국어 자막 1~2줄",
+      "prompt": "English video prompt"
+    }
   }
 }
 
@@ -554,14 +568,46 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
 - slides는 4~6장. 카드 이미지에 그대로 들어가므로 "1장:" 같은 번호·마크다운 없이 문구만, 짧고 읽기 쉽게.
 - hashtags는 15개 이내, caption은 1,500자 이내.
 - blog.html은 소제목 3개 이상, 1,500자 안팎의 직접 쓴 듯한 글. 과장·허위 사실(가격·일정 등 주어지지 않은 숫자)을 지어내지 말 것.
-- 아동 개인정보(이름·학교 등)는 쓰지 말 것.
+- 아동 개인정보(이름·학교 등)는 쓰지 말 것.${MEDIA_RULES}
 - 오늘은 ${WD.ymd ? WD.ymd() : new Date().toISOString().slice(0, 10)}입니다. 연도·날짜는 이 기준으로만 쓰고, 확실하지 않으면 연도를 쓰지 말 것.`;
 
     const res = await call({ prompt, systemInstruction, responseJson: true, task: 'social_post', timeoutMs: 60000 });
     return {
       instagram: res.instagram || { caption: '', hashtags: [], slides: [] },
       blog: res.blog || { title: '', summary: '', tags: [], html: '' },
+      media: normalizeMedia(res.media),
     };
+  }
+
+  /* ---------- 사진·동영상 프롬프트 ---------- */
+  function normalizeMedia(m) {
+    if (!m || typeof m !== 'object') return null;
+    const photos = (Array.isArray(m.photos) ? m.photos : []).map((p) => (typeof p === 'string' ? { title: '', prompt: p } : { title: String(p?.title || ''), prompt: String(p?.prompt || '') })).filter((p) => p.prompt.trim()).slice(0, 6);
+    const v = m.video && typeof m.video === 'object' ? m.video : null;
+    const video = v && String(v.prompt || '').trim() ? { title: String(v.title || ''), duration: String(v.duration || ''), scenes: (Array.isArray(v.scenes) ? v.scenes : []).map(String).slice(0, 8), caption: String(v.caption || ''), prompt: String(v.prompt) } : null;
+    return photos.length || video ? { photos, video } : null;
+  }
+  /** 글 내용에 맞는 사진·동영상 생성용 프롬프트만 따로 만들기 */
+  async function generateMediaPrompts({ topic = '', context = '' }) {
+    if (!String(topic || context).trim()) throw new Error('주제를 먼저 입력해 주세요.');
+    const systemInstruction = '당신은 우리두리사회적협동조합의 SNS 사진·영상 기획자입니다. 반드시 요청된 JSON 스키마로만 응답하세요.';
+    const prompt = `아래 홍보 글에 어울리는 사진·동영상을 AI 도구로 만들 수 있도록 프롬프트를 작성해 주세요.
+
+- 주제: ${topic}
+- 글 내용: ${String(context || '').slice(0, 1500)}
+
+[응답 JSON 형식]
+{
+  "photos": [{ "title": "어떤 사진인지 한국어 한 줄", "prompt": "English image prompt" }],
+  "video": { "title": "영상 콘셉트 한국어 한 줄", "duration": "8초", "scenes": ["0~3초: ...", "3~6초: ...", "6~8초: ..."], "caption": "한국어 자막", "prompt": "English video prompt" }
+}
+
+[작성 규칙]${MEDIA_RULES.replace(/media\./g, '')}
+- 매번 조금씩 다른 장면·구도로 제안할 것.`;
+    const res = await call({ prompt, systemInstruction, responseJson: true, task: 'media_prompts', timeoutMs: 60000 });
+    const m = normalizeMedia(res.media || res);
+    if (!m) throw new Error('프롬프트를 만들지 못했어요. 다시 눌러 주세요.');
+    return m;
   }
 
   /* ---------- SNS / 블로그 자동 업로드 웹훅 연동 ---------- */
@@ -703,6 +749,7 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     chat,
     autoCreateDocContent,
     generateSocialPost,
+    generateMediaPrompts,
     getSnsConfig,
     saveSnsConfig,
     // 인스타는 우리두리 SNS 봇(WD.sns)으로 게시, 블로그는 반자동(복사 + 글쓰기 열기)

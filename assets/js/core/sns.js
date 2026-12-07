@@ -252,6 +252,66 @@
     return { message: '인스타그램에 게시했습니다!', ...r };
   }
 
+  /* ---------------- 사진·동영상 프롬프트 ---------------- */
+  const ICON_PHOTO = '<svg class="ico" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h3l2-3h6l2 3h3a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="4"/></svg>';
+  const ICON_VIDEO = '<svg class="ico" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/></svg>';
+  const TOOL_LINKS = {
+    photo: [['Google Flow 열기', 'https://labs.google/fx/tools/flow'], ['Gemini 열기', 'https://gemini.google.com/app']],
+    video: [['Google Flow 열기 (Veo 영상)', 'https://labs.google/fx/tools/flow'], ['Gemini 열기', 'https://gemini.google.com/app']],
+  };
+
+  /** 사진/동영상 프롬프트 창. media가 없으면 바로 만듦. onUpdate(media)로 새 결과 전달 */
+  async function openMediaModal(kind, media, { topic = '', context = '', onUpdate } = {}) {
+    const isPhoto = kind === 'photo';
+    const has = (m) => (isPhoto ? m?.photos?.length : m?.video?.prompt);
+    const m = WD.ui.modal({
+      title: isPhoto ? '사진 프롬프트' : '동영상 프롬프트', size: 'lg', hideOk: true, cancelText: '닫기',
+      body: `<div class="sns-media-modal" data-mm><div class="ai-loading sns-wait">${icon('refresh', 'spin')} <span>${isPhoto ? '사진' : '동영상'} 프롬프트를 만드는 중이에요…</span></div></div>`,
+    });
+    const box = m.el.querySelector('[data-mm]');
+    const copyBtn = (text, label = '복사') => `<button type="button" class="btn primary sns-mid" data-mm-copy="${esc(text)}">${icon('check', 'xs')} ${label}</button>`;
+    const render = (md) => {
+      const links = TOOL_LINKS[kind].map(([t, u]) => `<a class="btn ghost sm" href="${u}" target="_blank" rel="noopener noreferrer">${icon('link', 'xs')} ${t}</a>`).join('');
+      const how = `<p class="sns-hint">아래 문장을 <b>[복사]</b> → Google Flow나 Gemini를 열고 <b>붙여넣기</b> 하면 ${isPhoto ? '사진이' : '영상이'} 만들어져요. (각 도구의 무료 한도 안에서)</p>`;
+      let html = how;
+      if (isPhoto) {
+        html += md.photos.map((p, i) => `<div class="sns-mm-item"><div class="sns-mm-title"><span class="sns-num sm">${i + 1}</span><b>${esc(p.title || `사진 ${i + 1}`)}</b></div>
+          <textarea readonly rows="4">${esc(p.prompt)}</textarea>${copyBtn(p.prompt)}</div>`).join('');
+      } else {
+        const v = md.video;
+        html += `<div class="sns-mm-item"><div class="sns-mm-title"><b>${esc(v.title || '릴스 영상')}</b>${v.duration ? `<span class="tag">${esc(v.duration)} · 세로 9:16</span>` : ''}</div>
+          ${v.scenes.length ? `<ol class="sns-mm-scenes">${v.scenes.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}
+          <label class="fld"><span>영상 만들기 문장 (영어)</span><textarea readonly rows="6">${esc(v.prompt)}</textarea></label>${copyBtn(v.prompt, '영상 문장 복사')}
+          ${v.caption ? `<label class="fld mt-s"><span>영상에 넣을 자막</span><textarea readonly rows="2">${esc(v.caption)}</textarea></label>${copyBtn(v.caption, '자막 복사')}` : ''}</div>`;
+      }
+      html += `<div class="row gap-s wrap mt-s">${links}<button type="button" class="btn ghost sm" data-mm-again>${icon('refresh', 'xs')} 다른 걸로 다시 만들기</button></div>`;
+      box.innerHTML = html;
+      box.querySelectorAll('[data-mm-copy]').forEach((b) => b.addEventListener('click', async () => {
+        await copyPlain(b.dataset.mmCopy);
+        const t = b.innerHTML; b.innerHTML = `${icon('check', 'xs')} 복사됐어요`; setTimeout(() => { b.innerHTML = t; }, 1600);
+        WD.ui.toast('복사했어요. Google Flow나 Gemini에 붙여넣으세요.');
+      }));
+      box.querySelector('[data-mm-again]').addEventListener('click', () => load(true));
+    };
+    const load = async (force) => {
+      if (!force && has(media)) { render(media); return; }
+      box.innerHTML = `<div class="ai-loading sns-wait">${icon('refresh', 'spin')} <span>${isPhoto ? '사진' : '동영상'} 프롬프트를 만드는 중이에요… (10~20초)</span></div>`;
+      try {
+        const fresh = await WD.gemini.generateMediaPrompts({ topic, context });
+        media = { photos: fresh.photos?.length ? fresh.photos : (media?.photos || []), video: fresh.video || media?.video || null };
+        onUpdate && onUpdate(media);
+        if (!has(media)) throw new Error('프롬프트를 만들지 못했어요. 다시 눌러 주세요.');
+        render(media);
+      } catch (e) {
+        box.innerHTML = `<div class="alert alert-danger">${icon('alert')}<span>${esc(e.message)}</span></div><button type="button" class="btn ghost mt-s" data-mm-retry>${icon('refresh', 'xs')} 다시 시도</button>`;
+        box.querySelector('[data-mm-retry]').addEventListener('click', () => load(true));
+        if (e.isConfigError) WD.gemini.openSettingsModal?.();
+      }
+    };
+    load(false);
+    return m;
+  }
+
   /* ---------------- 설정 모달 ---------------- */
   function openSettings(onSaved) {
     const b = getBot();
@@ -299,6 +359,6 @@
   WD.sns = {
     IG_HANDLE, BLOG_ID, getBot, saveBot, botReady, cleanCaption, cleanSlide, renderCards,
     status, publishNow, schedule, queue, cancel,
-    blogWriteUrl, blogCopyTitle, blogCopyBodyAndOpen, blogOpenWithTitle, blogCopyBody, copyRich, copyPlain, blogDrafts, publishDraft, openSettings,
+    blogWriteUrl, blogCopyTitle, blogCopyBodyAndOpen, blogOpenWithTitle, blogCopyBody, openMediaModal, ICON_PHOTO, ICON_VIDEO, copyRich, copyPlain, blogDrafts, publishDraft, openSettings,
   };
 })();

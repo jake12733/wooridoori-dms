@@ -213,6 +213,7 @@
           ${m.sns ? `<div class="ai-res mt-s">
             ${m.sns.instagram?.caption ? `<div class="ai-row"><div><b>인스타그램 초안</b><p class="tiny mt-xs pre">${esc(m.sns.instagram.caption)}\n${esc((m.sns.instagram.hashtags || []).join(' '))}</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-pub="${idx}:instagram">${I('send', 'xs')} 인스타 자동 업로드</button><button type="button" class="btn sm ghost" data-chat-copy-ig="${idx}">복사</button></div></div>` : ''}
             ${m.sns.blog?.title ? `<div class="ai-row"><div><b>블로그 초안: ${esc(m.sns.blog.title)}</b><p class="tiny muted mt-xs">${esc(m.sns.blog.summary || '')}</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-pub="${idx}:blog">${I('send', 'xs')} 블로그 자동 업로드</button><button type="button" class="btn sm ghost" data-chat-copy-bl="${idx}">복사</button><a class="btn sm ghost" href="https://blog.naver.com/wooriduri1004" target="_blank" rel="noopener noreferrer">블로그 열기</a></div></div>` : ''}
+            <div class="ai-row"><div><b>사진 · 동영상 프롬프트</b><p class="tiny muted mt-xs">이 글에 어울리는 사진·영상을 Google Flow나 Gemini로 만들 수 있는 문장</p></div><div class="row gap-s wrap"><button type="button" class="btn sm ghost" data-chat-media="${idx}:photo">${WD.sns ? WD.sns.ICON_PHOTO : ''} 사진 프롬프트</button><button type="button" class="btn sm ghost" data-chat-media="${idx}:video">${WD.sns ? WD.sns.ICON_VIDEO : ''} 동영상 프롬프트</button></div></div>
           </div>` : ''}
           ${m.autoDoc ? `<div class="ai-res mt-s"><div class="ai-row"><div><b>자동 제작 문서: ${esc(m.autoDoc.title)}</b><p class="tiny muted mt-xs">${esc(m.autoDoc.summary || '')}</p></div>${writable.length ? `<button type="button" class="btn sm primary" data-chat-regdoc="${idx}">${I('save', 'xs')} 문서함에 바로 등록</button>` : ''}</div></div>` : ''}
           ${m.role === 'model' ? `<div class="ai-msg-actions">
@@ -234,6 +235,13 @@
         const tmp = document.createElement('div'); tmp.innerHTML = bl.html || '';
         await copyText(`${bl.title || ''}\n\n${tmp.innerText || tmp.textContent || ''}`);
         WD.ui.toast('블로그 제목·본문을 복사했습니다.');
+      }));
+      logEl.querySelectorAll('[data-chat-media]').forEach((b) => b.addEventListener('click', () => {
+        const [idxStr, kind] = b.dataset.chatMedia.split(':');
+        const msg = messages[+idxStr];
+        if (!msg?.sns) return;
+        const ctx = `${msg.sns.instagram?.caption || ''}\n${msg.sns.blog?.title || ''}\n${msg.sns.blog?.summary || ''}`;
+        WD.sns.openMediaModal(kind, msg.sns.media || null, { topic: (messages[+idxStr - 1]?.text || '').slice(0, 80), context: ctx, onUpdate: (mm) => { msg.sns.media = mm; saveChat(); } });
       }));
       logEl.querySelectorAll('[data-chat-pub]').forEach((b) => b.addEventListener('click', async () => {
         const [idxStr, ch] = b.dataset.chatPub.split(':');
@@ -538,10 +546,21 @@
           </div>
           <p class="tiny muted mt-s">네이버는 자동 올리기를 막아 두어(2020년 글쓰기 API 종료) 붙여넣기와 [발행]만 직접 해 주세요.</p>
         </section>` : ''}
+        <section class="card sns-easy mb-s">
+          <div class="sns-step-head"><span class="sns-num alt">+</span><h2>사진 · 동영상도 만들고 싶다면</h2></div>
+          <p class="sns-hint">AI가 이 글에 어울리는 사진·동영상 만들기 문장(프롬프트)을 준비했어요. 버튼을 누르고 [복사]해서 Google Flow나 Gemini에 붙여넣으면 됩니다.</p>
+          <div class="sns-media-btns">
+            <button type="button" class="btn ghost sns-big sns-media" data-media="photo">${S.ICON_PHOTO} 사진 프롬프트</button>
+            <button type="button" class="btn ghost sns-big sns-media" data-media="video">${S.ICON_VIDEO} 동영상 프롬프트</button>
+          </div>
+        </section>
       </div>`;
 
       if (showInsta) drawCards();
       const q = (s) => snsResEl.querySelector(s);
+      let media = res.media || null;
+      const mediaContext = `${ig.caption || ''}\n${bl.title || ''}\n${(bl.summary || '')}`;
+      snsResEl.querySelectorAll('[data-media]').forEach((b) => b.addEventListener('click', () => S.openMediaModal(b.dataset.media, media, { topic, context: mediaContext, onUpdate: (mm) => { media = mm; } })));
       q('[data-redraw]')?.addEventListener('click', () => {
         snsSlides = [...snsResEl.querySelectorAll('[data-slide]')].map((t) => t.value.trim()).filter(Boolean);
         drawCards();
