@@ -313,14 +313,23 @@
         const isAutoDoc = !isSns && /(문서|보고서|공문|안내문|회의록|계획서|가정통신문).*(작성|만들|제작|생성)/.test(text);
         if (isSns) {
           const ch = /인스타/.test(text) && !/블로그/.test(text) ? 'instagram' : (/블로그/.test(text) && !/인스타/.test(text) ? 'blog' : 'all');
-          const sns = await WD.gemini.generateSocialPost({ channel: ch, topic: text, keyPoints: text });
-          const summaryMsg = `${ch === 'instagram' ? '인스타그램' : ch === 'blog' ? '네이버 블로그' : '인스타그램·블로그'} 원고를 자동 생성했습니다. 아래 버튼으로 바로 자동 업로드(웹훅 연동 시)하거나 복사해 발행하실 수 있습니다.`;
+          loader.innerHTML = `<div class="ai-loading">${I('refresh', 'spin')} <span>인스타·블로그·사진/영상 프롬프트를 동시에 만드는 중…</span></div>`;
+          const fast = await WD.gemini.generateSocialFast({ channel: ch, topic: text, keyPoints: text });
+          const sns = { instagram: fast.instagram || { caption: '', hashtags: [], slides: [] }, blog: fast.blog || { title: '', summary: '', tags: [], html: '' }, media: fast.media };
+          const summaryMsg = `${ch === 'instagram' ? '인스타그램' : ch === 'blog' ? '네이버 블로그' : '인스타그램·블로그'} 원고를 자동 생성했습니다 (${fast.total}초). 아래 버튼으로 바로 올리거나 복사해 쓰실 수 있습니다.`;
           messages.push({ role: 'model', text: summaryMsg, sns, model: WD.gemini.getStatus().model });
         } else if (isAutoDoc) {
           const autoDoc = await WD.gemini.autoCreateDocContent({ docType: '실무 문서', title: '', folderName: writable[0]?.name || '수업·운영', docDate: today, keyPoints: text });
           messages.push({ role: 'model', text: `'${autoDoc.title}' 문서를 자동 제작했습니다. 아래 [문서함에 바로 등록] 버튼을 누르면 즉시 저장되고 편집 화면으로 이동합니다.`, autoDoc, model: WD.gemini.getStatus().model });
         } else {
-          const res = await WD.gemini.chat({ messages, thinking, useCompanyContext, user: u });
+          let firstAt = 0;
+          const t0c = performance.now();
+          const res = await WD.gemini.chat({ messages, thinking, useCompanyContext, user: u, onText: (t) => {
+            if (!firstAt) firstAt = performance.now();
+            loader.innerHTML = `<div class="ai-msg-meta"><b>우리두리 AI</b><span class="tag">답하는 중</span></div><div class="ai-msg-body">${formatMdLight(t)}<span class="ai-caret"></span></div>`;
+            logEl.scrollTop = logEl.scrollHeight;
+          } });
+          res.model = `${res.model} · ${((performance.now() - t0c) / 1000).toFixed(1)}초`;
           messages.push({ role: 'model', text: res.text, thoughts: res.thoughts, model: res.model });
         }
         saveChat();
@@ -489,21 +498,45 @@
       } catch (e) { box.innerHTML = `<div class="alert alert-danger slim">${I('alert')}<span>${esc(e.message)}</span></div>`; }
     };
 
-    const renderSnsResult = (channel, res, topic) => {
+    /* 결과 화면: 틀을 먼저 보여주고, 인스타·블로그·사진/영상 중 먼저 끝난 것부터 바로 채움 */
+    let snsRun = 0;
+    const renderSnsShell = (channel, topic) => {
       const showInsta = channel !== 'blog';
       const showBlog = channel !== 'instagram';
-      const ig = res.instagram || {};
-      const bl = res.blog || {};
-      const blHtml = sanitizeHtml(bl.html);
+      const num = (k) => `<span class="sns-num">${k}</span>`;
+      const wait = (msg) => `<div class="sns-skel"><div class="ai-loading sns-wait">${I('refresh', 'spin')} <span>${msg}</span></div><div class="sns-skel-bar"></div><div class="sns-skel-bar short"></div></div>`;
+      snsResEl.innerHTML = `<div class="sns-result">
+        <div class="sns-timer" data-timer>${I('clock', 'xs')} <span>0.0초</span> · "${esc(topic)}" 만드는 중</div>
+        ${showInsta ? `<section class="card sns-easy mb-s" data-sec-ig>
+          <div class="sns-step-head">${num(2)}<h2>인스타그램에 올리기</h2><span class="sns-done-tag hidden" data-t-ig></span></div>
+          <div data-ig-body>${wait('인스타 글과 카드를 만들고 있어요…')}</div>
+        </section>` : ''}
+        ${showBlog ? `<section class="card sns-easy mb-s" data-sec-bl>
+          <div class="sns-step-head">${num(showInsta ? 3 : 2)}<h2>네이버 블로그에 올리기</h2><span class="sns-done-tag hidden" data-t-bl></span></div>
+          <div data-bl-body>${wait('블로그 글을 쓰고 있어요…')}</div>
+        </section>` : ''}
+        <section class="card sns-easy mb-s">
+          <div class="sns-step-head"><span class="sns-num alt">+</span><h2>사진 · 동영상도 만들고 싶다면</h2><span class="sns-done-tag hidden" data-t-md></span></div>
+          <p class="sns-hint">AI가 이 글에 어울리는 사진·동영상 만들기 문장(프롬프트)을 준비해요. 버튼을 누르고 [복사]해서 Google Flow나 Gemini에 붙여넣으면 됩니다.</p>
+          <div class="sns-media-btns">
+            <button type="button" class="btn ghost sns-big sns-media" data-media="photo">${S.ICON_PHOTO} 사진 프롬프트</button>
+            <button type="button" class="btn ghost sns-big sns-media" data-media="video">${S.ICON_VIDEO} 동영상 프롬프트</button>
+          </div>
+        </section>
+      </div>`;
+    };
+    const markDone = (key, s) => { const t = snsResEl.querySelector(`[data-t-${key}]`); if (t) { t.textContent = `${s}초`; t.classList.remove('hidden'); } };
+
+    /* 인스타 부분 채우기 */
+    const fillInsta = (ig, topic) => {
+      const box = snsResEl.querySelector('[data-ig-body]');
+      if (!box) return;
       snsSlides = (ig.slides || []).map(S.cleanSlide).filter(Boolean).slice(0, 10);
       if (!snsSlides.length) snsSlides = [topic];
       snsCards = [];
       const igFullText = S.cleanCaption(`${ig.caption || ''}\n\n${(ig.hashtags || []).join(' ')}`);
       const defAt = new Date(Date.now() + 86400000); defAt.setHours(10, 0, 0, 0);
-      const num = (k) => `<span class="sns-num">${k}</span>`;
-      snsResEl.innerHTML = `<div class="sns-result">
-        ${showInsta ? `<section class="card sns-easy mb-s">
-          <div class="sns-step-head">${num(2)}<h2>인스타그램에 올리기</h2></div>
+      box.innerHTML = `
           <p class="sns-hint">이렇게 만들었어요. 카드를 누르면 크게 보입니다.</p>
           <div class="sns-cards" data-cards></div>
           <details class="sns-opts"><summary>글 내용 보기 · 고치기</summary>
@@ -523,46 +556,11 @@
               ${snsTop ? `<button type="button" class="btn ghost sm" data-save-cards>${I('download', 'xs')} 카드 이미지 저장</button>` : ''}
               <a class="btn ghost sm" href="https://www.instagram.com/wooriduri.center/" target="_blank" rel="noopener noreferrer">인스타 열기</a>
             </div>
-          </details>
-        </section>` : ''}
-        ${showBlog ? `<section class="card sns-easy mb-s">
-          <div class="sns-step-head">${num(showInsta ? 3 : 2)}<h2>네이버 블로그에 올리기</h2></div>
-          <p class="sns-hint">제목: <b data-bl-title-view>${esc(bl.title || topic)}</b></p>
-          <details class="sns-opts"><summary>블로그 글 미리보기 · 제목 고치기</summary>
-            <label class="fld mt-s"><span>제목</span><input id="sns-bl-title" value="${esc(bl.title || topic)}"></label>
-            <div class="ai-draft-preview" style="max-height:320px">${blHtml}</div>
-          </details>
-          <ol class="sns-blog-steps">
-            <li data-bstep="1" class="now"><button type="button" class="btn primary sns-big" data-bl-a>① 제목 복사하고 블로그 열기</button>
-              <p class="sns-hint">새 창이 열리면 <b>제목 칸</b>을 누르고 <kbd>Ctrl</kbd> + <kbd>V</kbd> (붙여넣기)</p></li>
-            <li data-bstep="2"><button type="button" class="btn primary sns-big" data-bl-b>② 본문 복사하기</button>
-              <p class="sns-hint">블로그 창의 <b>본문 칸</b>을 누르고 <kbd>Ctrl</kbd> + <kbd>V</kbd> → 오른쪽 위 <b>[발행]</b> 누르기</p></li>
-            <li data-bstep="3"><button type="button" class="btn ghost sns-mid" data-bl-c>${I('check')} 다 올렸어요</button></li>
-          </ol>
-          <div class="sns-done-box hidden" data-bl-done></div>
-          <div class="row gap-s wrap mt-s">
-            ${snsTop ? `<button type="button" class="btn ghost sm" data-bl-queue>나중에 올리기 (대기 목록에 저장)</button>` : ''}
-            ${writable.length ? `<button type="button" class="btn ghost sm" data-save-bl>${I('doc', 'xs')} 문서함 저장</button>` : ''}
-          </div>
-          <p class="tiny muted mt-s">네이버는 자동 올리기를 막아 두어(2020년 글쓰기 API 종료) 붙여넣기와 [발행]만 직접 해 주세요.</p>
-        </section>` : ''}
-        <section class="card sns-easy mb-s">
-          <div class="sns-step-head"><span class="sns-num alt">+</span><h2>사진 · 동영상도 만들고 싶다면</h2></div>
-          <p class="sns-hint">AI가 이 글에 어울리는 사진·동영상 만들기 문장(프롬프트)을 준비했어요. 버튼을 누르고 [복사]해서 Google Flow나 Gemini에 붙여넣으면 됩니다.</p>
-          <div class="sns-media-btns">
-            <button type="button" class="btn ghost sns-big sns-media" data-media="photo">${S.ICON_PHOTO} 사진 프롬프트</button>
-            <button type="button" class="btn ghost sns-big sns-media" data-media="video">${S.ICON_VIDEO} 동영상 프롬프트</button>
-          </div>
-        </section>
-      </div>`;
-
-      if (showInsta) drawCards();
-      const q = (s) => snsResEl.querySelector(s);
-      let media = res.media || null;
-      const mediaContext = `${ig.caption || ''}\n${bl.title || ''}\n${(bl.summary || '')}`;
-      snsResEl.querySelectorAll('[data-media]').forEach((b) => b.addEventListener('click', () => S.openMediaModal(b.dataset.media, media, { topic, context: mediaContext, onUpdate: (mm) => { media = mm; } })));
+          </details>`;
+      drawCards();
+      const q = (s) => box.querySelector(s);
       q('[data-redraw]')?.addEventListener('click', () => {
-        snsSlides = [...snsResEl.querySelectorAll('[data-slide]')].map((t) => t.value.trim()).filter(Boolean);
+        snsSlides = [...box.querySelectorAll('[data-slide]')].map((t) => t.value.trim()).filter(Boolean);
         drawCards();
       });
       q('[data-regen]')?.addEventListener('click', () => { if (lastReq) runGenerate(lastReq); });
@@ -575,7 +573,6 @@
           await new Promise((r) => setTimeout(r, 300));
         }
       }));
-
       /* 딸깍 한 번으로 인스타 게시 (확인창 없음 — 위에 보이는 카드 그대로 올라감) */
       q('[data-ig-now]')?.addEventListener('click', async (e) => {
         const b = e.currentTarget;
@@ -610,11 +607,36 @@
           b.disabled = false;
         }
       });
+    };
 
-      /* 블로그: ① 제목 복사 + 열기 → ② 본문 복사 → ③ 완료 */
+    /* 블로그 부분 채우기: ① 제목 복사 + 열기 → ② 본문 복사 → ③ 완료 */
+    const fillBlog = (bl, topic) => {
+      const box = snsResEl.querySelector('[data-bl-body]');
+      if (!box) return;
+      const blHtml = sanitizeHtml(bl.html);
+      box.innerHTML = `
+          <p class="sns-hint">제목: <b data-bl-title-view>${esc(bl.title || topic)}</b></p>
+          <details class="sns-opts"><summary>블로그 글 미리보기 · 제목 고치기</summary>
+            <label class="fld mt-s"><span>제목</span><input id="sns-bl-title" value="${esc(bl.title || topic)}"></label>
+            <div class="ai-draft-preview" style="max-height:320px">${blHtml}</div>
+          </details>
+          <ol class="sns-blog-steps">
+            <li data-bstep="1" class="now"><button type="button" class="btn primary sns-big" data-bl-a>① 제목 복사하고 블로그 열기</button>
+              <p class="sns-hint">새 창이 열리면 <b>제목 칸</b>을 누르고 <kbd>Ctrl</kbd> + <kbd>V</kbd> (붙여넣기)</p></li>
+            <li data-bstep="2"><button type="button" class="btn primary sns-big" data-bl-b>② 본문 복사하기</button>
+              <p class="sns-hint">블로그 창의 <b>본문 칸</b>을 누르고 <kbd>Ctrl</kbd> + <kbd>V</kbd> → 오른쪽 위 <b>[발행]</b> 누르기</p></li>
+            <li data-bstep="3"><button type="button" class="btn ghost sns-mid" data-bl-c>${I('check')} 다 올렸어요</button></li>
+          </ol>
+          <div class="sns-done-box hidden" data-bl-done></div>
+          <div class="row gap-s wrap mt-s">
+            ${snsTop ? `<button type="button" class="btn ghost sm" data-bl-queue>나중에 올리기 (대기 목록에 저장)</button>` : ''}
+            ${writable.length ? `<button type="button" class="btn ghost sm" data-save-bl>${I('doc', 'xs')} 문서함 저장</button>` : ''}
+          </div>
+          <p class="tiny muted mt-s">네이버는 자동 올리기를 막아 두어(2020년 글쓰기 API 종료) 붙여넣기와 [발행]만 직접 해 주세요.</p>`;
+      const q = (s) => box.querySelector(s);
       const blTitle = () => (q('#sns-bl-title')?.value || '').trim() || bl.title || topic;
       q('#sns-bl-title')?.addEventListener('input', () => { const v = q('[data-bl-title-view]'); if (v) v.textContent = blTitle(); });
-      const setStep = (k) => snsResEl.querySelectorAll('[data-bstep]').forEach((li) => {
+      const setStep = (k) => box.querySelectorAll('[data-bstep]').forEach((li) => {
         const s = +li.dataset.bstep; li.classList.toggle('now', s === k); li.classList.toggle('done', s < k);
       });
       q('[data-bl-a]')?.addEventListener('click', async () => { await S.blogOpenWithTitle(blTitle()); setStep(2); });
@@ -641,21 +663,44 @@
       });
     };
 
-    /* 글 만들기 */
+    const partError = (key, err) => {
+      const box = snsResEl.querySelector(key === 'instagram' ? '[data-ig-body]' : '[data-bl-body]');
+      if (!box) return;
+      box.innerHTML = `<div class="alert alert-danger">${I('alert')}<span>${esc(err.message)}</span></div><button type="button" class="btn ghost sns-mid mt-s" data-part-retry>${I('refresh', 'xs')} 다시 만들기</button>`;
+      box.querySelector('[data-part-retry]').addEventListener('click', () => { if (lastReq) runGenerate(lastReq); });
+    };
+
+    /* 글 만들기 (빠른 모드: 세 가지를 동시에 요청, 끝난 것부터 바로 표시) */
     let lastReq = null;
     const runGenerate = async (req) => {
       lastReq = req;
+      const run = ++snsRun;
       snsBtn.disabled = true;
-      snsResEl.innerHTML = `<div class="card sns-easy mb-s"><div class="ai-loading sns-wait">${I('refresh', 'spin')} <span>"${esc(req.topic)}" 글을 쓰고 있어요… 30초쯤 걸려요</span></div></div>`;
+      renderSnsShell(req.channel, req.topic);
       snsResEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      let media = null;
+      const mediaContext = () => `${req.topic}\n${req.keyPoints || ''}`;
+      snsResEl.querySelectorAll('[data-media]').forEach((b) => b.addEventListener('click', () => S.openMediaModal(b.dataset.media, media, { topic: req.topic, context: mediaContext(), onUpdate: (mm) => { media = mm; } })));
+      const t0 = performance.now();
+      const timerEl = snsResEl.querySelector('[data-timer] span');
+      const tick = setInterval(() => { if (timerEl) timerEl.textContent = `${((performance.now() - t0) / 1000).toFixed(1)}초`; }, 100);
+      const alive = () => run === snsRun;
       try {
-        const res = await WD.gemini.generateSocialPost(req);
-        renderSnsResult(req.channel, res, req.topic);
+        const out = await WD.gemini.generateSocialFast(req, {
+          onInstagram: (ig, s) => { if (alive()) { fillInsta(ig, req.topic); markDone('ig', s); } },
+          onBlog: (bl, s) => { if (alive()) { fillBlog(bl, req.topic); markDone('bl', s); } },
+          onMedia: (m, s) => { if (alive()) { media = m; markDone('md', s); } },
+          onError: (part, err) => { if (alive() && part !== 'media') partError(part, err); },
+        });
+        if (alive()) { const tm = snsResEl.querySelector('[data-timer]'); if (tm) tm.innerHTML = `${I('check', 'xs')} <span>${out.total}초 만에 완성</span> · "${esc(req.topic)}"`; }
       } catch (err) {
-        snsResEl.innerHTML = `<div class="alert alert-danger mb-s">${I('alert')}<span>${esc(err.message)}</span></div>`;
-        if (err.isConfigError) WD.gemini.openSettingsModal(refreshStatus);
+        if (alive()) {
+          snsResEl.innerHTML = `<div class="alert alert-danger mb-s">${I('alert')}<span>${esc(err.message)}</span></div>`;
+          if (err.isConfigError) WD.gemini.openSettingsModal(refreshStatus);
+        }
       } finally {
-        snsBtn.disabled = false;
+        clearInterval(tick);
+        if (alive()) snsBtn.disabled = false;
       }
     };
     snsForm.querySelectorAll('[data-chip]').forEach((c) => c.addEventListener('click', () => {

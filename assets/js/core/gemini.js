@@ -37,8 +37,8 @@
     firebase: {"apiKey":"AIzaSyDKxEAVU-rlNlC0PRGq8U6LqWnvH41qSmc","authDomain":"gen-lang-client-0134879762.firebaseapp.com","projectId":"gen-lang-client-0134879762","storageBucket":"gen-lang-client-0134879762.firebasestorage.app","messagingSenderId":"287279908997","appId":"1:287279908997:web:624d10f3fae08d9c5981ec"},
     siteKey: '6LcUL0EuAAAAABkwmb5pyiMob20IGY7IAnZ_psun',
     sdk: '12.6.0',
-    model: 'gemini-4-hydrogen',
-    fallback: 'gemini-3.5-flash-lite',
+    model: 'gemini-3.5-flash-lite',
+    fallback: 'gemini-4-hydrogen',
   };
   let appCheckP = null;
   async function builtinToken() {
@@ -145,7 +145,7 @@
     return `Gemini API 오류 (${status}): ${detail || '알 수 없는 오류'}`;
   }
 
-  async function call({ prompt = '', contents = null, systemInstruction = '', responseJson = false, thinking = false, returnMeta = false, task = 'generate', payload = null, timeoutMs = 45000 }) {
+  async function call({ prompt = '', contents = null, systemInstruction = '', responseJson = false, thinking = false, returnMeta = false, task = 'generate', payload = null, timeoutMs = 45000, onText = null }) {
     const cfg = getConfig();
     if (cfg.mode === 'proxy' && !cfg.proxyUrl) {
       throw new GeminiConfigError('프록시 엔드포인트 URL이 설정되지 않았습니다. [API 설정]에서 주소를 입력해 주세요.');
@@ -159,6 +159,8 @@
       ? contents
       : [{ role: 'user', parts: [{ text: prompt }] }];
 
+    const streaming = typeof onText === 'function' && cfg.mode !== 'proxy';
+    const method = streaming ? ':streamGenerateContent?alt=sse' : ':generateContent';
     const tryOnce = async (modelId, useThinking) => {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -173,7 +175,7 @@
           if (systemInstruction) body.systemInstruction = { parts: [{ text: systemInstruction }] };
           let token = '';
           try { token = await builtinToken(); } catch (e) { const er = new Error('내장 AI 보안 확인(App Check)에 실패했습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.'); er.status = 401; throw er; }
-          res = await fetch(`https://firebasevertexai.googleapis.com/v1beta/projects/${BUILTIN.firebase.projectId}/models/${encodeURIComponent(modelId)}:generateContent`, {
+          res = await fetch(`https://firebasevertexai.googleapis.com/v1beta/projects/${BUILTIN.firebase.projectId}/models/${encodeURIComponent(modelId)}${method}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': BUILTIN.firebase.apiKey, 'X-Firebase-AppId': BUILTIN.firebase.appId, 'X-Firebase-AppCheck': token },
             signal: ctl.signal,
@@ -196,7 +198,7 @@
             }),
           });
         } else {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}${method}`;
           const generationConfig = {
             temperature: useThinking ? 0.5 : 0.3,
             ...(responseJson ? { responseMimeType: 'application/json' } : {}),
@@ -212,6 +214,29 @@
           });
         }
 
+        if (streaming && res.ok && res.body) {
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = ''; let acc = ''; let thAcc = '';
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let nl;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+              const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+              if (!line.startsWith('data:')) continue;
+              const js = line.slice(5).trim();
+              if (!js || js === '[DONE]') continue;
+              let chunk; try { chunk = JSON.parse(js); } catch (e) { continue; }
+              for (const p of chunk?.candidates?.[0]?.content?.parts || []) { if (p.thought) thAcc += p.text || ''; else acc += p.text || ''; }
+              try { onText(acc); } catch (e) { /* 화면 갱신 오류 무시 */ }
+            }
+          }
+          if (!acc.trim()) throw new Error('Gemini API로부터 유효한 응답 텍스트를 받지 못했습니다.');
+          const parsedS = responseJson ? parseJsonResponse(acc) : acc.trim();
+          return returnMeta ? { text: parsedS, thoughts: thAcc.trim(), model: modelId } : parsedS;
+        }
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           const msg = data?.error?.message || data?.message || res.statusText;
@@ -508,7 +533,7 @@ ${sourceText}
   }
 
   /** OpenAI 스타일 멀티턴 대화 + 깊은 사고(Thinking) 모드 */
-  async function chat({ messages = [], thinking = false, useCompanyContext = true, user = null }) {
+  async function chat({ messages = [], thinking = false, useCompanyContext = true, user = null, onText = null }) {
     const u = user || WD.auth?.currentRaw?.();
     const ctxText = useCompanyContext && u ? buildCompanyContext(u) : '';
     const systemInstruction = [
@@ -530,6 +555,7 @@ ${sourceText}
       returnMeta: true,
       task: 'chat',
       timeoutMs: 60000,
+      onText,
     });
   }
 
@@ -569,15 +595,35 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
 
   const MEDIA_RULES = "\n- media.photos는 3개. 이 글에 넣을 사진을 AI 이미지 도구(Google Flow, Gemini, Midjourney 등)로 만들 수 있게 영어 프롬프트로 작성: 실제 사진 같은 자연스러운 실사(photorealistic, natural light), 등장인물은 모두 한국인(Korean), 장소·행동·구도·조명·렌즈·분위기를 구체적으로, 세로 4:5 비율, 이미지 안에 글자·로고·워터마크 없음(no text, no logo). 아이가 나오면 뒷모습·손 위주 또는 얼굴이 크게 드러나지 않는 구도로.\n- media.video는 인스타 릴스용 세로 9:16, 8초 내외 한 장면 영상 프롬프트(Google Flow/Veo용 영어): 장면, 카메라 움직임(slow dolly in 등), 조명, 분위기, 사운드 분위기까지. 실사, 한국인, 화면 속 글자 없음. scenes는 한국어로 초 단위 흐름, caption은 영상에 얹을 한국어 자막.";
 
-  /** 인스타 & 네이버 블로그 자동 글 작성 */
-  async function generateSocialPost({ channel = 'all', topic = '', target = '', keyPoints = '', cta = '', tone = '따뜻하고 신뢰감 있는 협동조합 톤' }) {
+  /** 인스타 & 네이버 블로그 자동 글 작성 (요청한 부분만 만들어 빠르게) */
+  async function generateSocialPost({ channel = 'all', topic = '', target = '', keyPoints = '', cta = '', tone = '따뜻하고 신뢰감 있는 협동조합 톤', withMedia = true }) {
     if (!String(topic || '').trim() && !String(keyPoints || '').trim()) {
       throw new Error('홍보 주제 또는 핵심 내용을 입력해 주세요.');
     }
+    const wantIg = channel !== 'blog';
+    const wantBl = channel !== 'instagram';
     const systemInstruction = '당신은 우리두리사회적협동조합의 홍보·콘텐츠 마케터 AI입니다. 반드시 요청된 JSON 스키마로만 응답하세요.';
-    const prompt = `다음 주제로 SNS/블로그 콘텐츠를 작성해 주세요.
+    const schema = [];
+    if (wantIg) schema.push(`  "instagram": {
+    "caption": "이모지와 줄바꿈이 자연스럽게 들어간 인스타그램 본문 (CTA 포함)",
+    "hashtags": ["#우리두리사회적협동조합", "#방과후교육", "..."],
+    "slides": ["카드뉴스 1장 표지 제목 (20자 이내)", "2장 핵심 내용 (60자 이내)", "3장 핵심 내용", "4장 핵심 내용", "마지막 장 안내/CTA 문구"]
+  }`);
+    if (wantBl) schema.push(`  "blog": {
+    "title": "네이버 검색에 잘 걸리는 블로그 제목",
+    "summary": "글 요약 2문장",
+    "tags": ["키워드1", "키워드2", "키워드3"],
+    "html": "<h2>소제목</h2><p>가독성 좋은 블로그 본문 단락...</p><ul><li>...</li></ul> (완성형 HTML)"
+  }`);
+    if (withMedia) schema.push(`  "media": {
+    "photos": [{ "title": "어떤 사진인지 한국어 한 줄", "prompt": "English image prompt" }],
+    "video": { "title": "영상 콘셉트 한국어 한 줄", "duration": "8초", "scenes": ["0~3초: 장면 설명(한국어)", "3~6초: ...", "6~8초: ..."], "caption": "영상 위에 넣을 짧은 한국어 자막 1~2줄", "prompt": "English video prompt" }
+  }`);
+    const rules = [];
+    if (wantIg) rules.push('- slides는 4~6장. 카드 이미지에 그대로 들어가므로 "1장:" 같은 번호·마크다운 없이 문구만, 짧고 읽기 쉽게.', '- hashtags는 15개 이내, caption은 1,000자 이내.');
+    if (wantBl) rules.push('- blog.html은 소제목 3개 이상, 1,200자 안팎의 직접 쓴 듯한 글. 과장·허위 사실(가격·일정 등 주어지지 않은 숫자)을 지어내지 말 것.');
+    const prompt = `다음 주제로 ${wantIg && wantBl ? '인스타그램 + 네이버 블로그' : wantIg ? '인스타그램' : '네이버 블로그'} 콘텐츠를 작성해 주세요.
 
-- 생성 대상: ${channel === 'instagram' ? '인스타그램만' : channel === 'blog' ? '네이버 블로그만' : '인스타그램 + 네이버 블로그 동시'}
 - 주제: ${topic}
 - 타겟 독자: ${target || '학부모, 지역사회, 교육 기관'}
 - 문체/톤: ${tone}
@@ -586,44 +632,39 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
 
 [응답 JSON 형식]
 {
-  "instagram": {
-    "caption": "이모지와 줄바꿈이 자연스럽게 들어간 인스타그램 본문 (CTA 포함)",
-    "hashtags": ["#우리두리사회적협동조합", "#방과후교육", "..."],
-    "slides": ["카드뉴스 1장 표지 제목 (20자 이내)", "2장 핵심 내용 (60자 이내)", "3장 핵심 내용", "4장 핵심 내용", "마지막 장 안내/CTA 문구"]
-  },
-  "blog": {
-    "title": "네이버 검색에 잘 걸리는 블로그 제목",
-    "summary": "글 요약 2문장",
-    "tags": ["키워드1", "키워드2", "키워드3"],
-    "html": "<h2>소제목</h2><p>가독성 좋은 블로그 본문 단락...</p><ul><li>...</li></ul> (완성형 HTML)"
-  },
-  "media": {
-    "photos": [
-      { "title": "어떤 사진인지 한국어 한 줄", "prompt": "English image prompt" }
-    ],
-    "video": {
-      "title": "영상 콘셉트 한국어 한 줄",
-      "duration": "8초",
-      "scenes": ["0~3초: 장면 설명(한국어)", "3~6초: ...", "6~8초: ..."],
-      "caption": "영상 위에 넣을 짧은 한국어 자막 1~2줄",
-      "prompt": "English video prompt"
-    }
-  }
+${schema.join(',\n')}
 }
 
 [작성 규칙]
-- slides는 4~6장. 카드 이미지에 그대로 들어가므로 "1장:" 같은 번호·마크다운 없이 문구만, 짧고 읽기 쉽게.
-- hashtags는 15개 이내, caption은 1,500자 이내.
-- blog.html은 소제목 3개 이상, 1,500자 안팎의 직접 쓴 듯한 글. 과장·허위 사실(가격·일정 등 주어지지 않은 숫자)을 지어내지 말 것.
-- 아동 개인정보(이름·학교 등)는 쓰지 말 것.${MEDIA_RULES}
+${rules.join('\n')}
+- 아동 개인정보(이름·학교 등)는 쓰지 말 것.${withMedia ? MEDIA_RULES : ''}
 - 오늘은 ${WD.ymd ? WD.ymd() : new Date().toISOString().slice(0, 10)}입니다. 연도·날짜는 이 기준으로만 쓰고, 확실하지 않으면 연도를 쓰지 말 것.`;
 
     const res = await call({ prompt, systemInstruction, responseJson: true, task: 'social_post', timeoutMs: 60000 });
     return {
       instagram: res.instagram || { caption: '', hashtags: [], slides: [] },
       blog: res.blog || { title: '', summary: '', tags: [], html: '' },
-      media: normalizeMedia(res.media),
+      media: withMedia ? normalizeMedia(res.media) : null,
     };
+  }
+
+  /** 빠른 생성: 인스타 · 블로그 · 사진/영상 프롬프트를 동시에 요청하고 먼저 끝난 것부터 바로 보여줌 */
+  async function generateSocialFast(opts = {}, { onInstagram, onBlog, onMedia, onError } = {}) {
+    const ch = opts.channel || 'all';
+    const t0 = performance.now();
+    const sec = () => Math.round((performance.now() - t0) / 100) / 10;
+    const out = { instagram: null, blog: null, media: null, times: {} };
+    const jobs = [];
+    const wrap = (part, p, cb) => p.then((v) => { out[part] = v; out.times[part] = sec(); cb && cb(v, out.times[part]); return v; })
+      .catch((e) => { out.times[part] = sec(); onError && onError(part, e); throw e; });
+    if (ch !== 'blog') jobs.push(wrap('instagram', generateSocialPost({ ...opts, channel: 'instagram', withMedia: false }).then((r) => r.instagram), onInstagram));
+    if (ch !== 'instagram') jobs.push(wrap('blog', generateSocialPost({ ...opts, channel: 'blog', withMedia: false }).then((r) => r.blog), onBlog));
+    jobs.push(wrap('media', generateMediaPrompts({ topic: opts.topic, context: [opts.keyPoints, opts.target].filter(Boolean).join(' / ') }), onMedia));
+    const settled = await Promise.allSettled(jobs);
+    const main = settled.slice(0, ch === 'all' ? 2 : 1);
+    if (main.every((s) => s.status === 'rejected')) throw main[0].reason;
+    out.total = sec();
+    return out;
   }
 
   /* ---------- 사진·동영상 프롬프트 ---------- */
@@ -797,6 +838,7 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     autoCreateDocContent,
     generateSocialPost,
     generateMediaPrompts,
+    generateSocialFast,
     getSnsConfig,
     saveSnsConfig,
     // 인스타는 우리두리 SNS 봇(WD.sns)으로 게시, 블로그는 반자동(복사 + 글쓰기 열기)
