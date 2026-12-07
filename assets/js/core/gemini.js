@@ -540,7 +540,7 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
   "instagram": {
     "caption": "이모지와 줄바꿈이 자연스럽게 들어간 인스타그램 본문 (CTA 포함)",
     "hashtags": ["#우리두리사회적협동조합", "#방과후교육", "..."],
-    "slides": ["카드뉴스 1장 표지 문구", "2장 핵심 문구", "3장 안내/CTA 문구"]
+    "slides": ["카드뉴스 1장 표지 제목 (20자 이내)", "2장 핵심 내용 (60자 이내)", "3장 핵심 내용", "4장 핵심 내용", "마지막 장 안내/CTA 문구"]
   },
   "blog": {
     "title": "네이버 검색에 잘 걸리는 블로그 제목",
@@ -548,7 +548,13 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     "tags": ["키워드1", "키워드2", "키워드3"],
     "html": "<h2>소제목</h2><p>가독성 좋은 블로그 본문 단락...</p><ul><li>...</li></ul> (완성형 HTML)"
   }
-}`;
+}
+
+[작성 규칙]
+- slides는 4~6장. 카드 이미지에 그대로 들어가므로 "1장:" 같은 번호·마크다운 없이 문구만, 짧고 읽기 쉽게.
+- hashtags는 15개 이내, caption은 1,500자 이내.
+- blog.html은 소제목 3개 이상, 1,500자 안팎의 직접 쓴 듯한 글. 과장·허위 사실(가격·일정 등 주어지지 않은 숫자)을 지어내지 말 것.
+- 아동 개인정보(이름·학교 등)는 쓰지 말 것.`;
 
     const res = await call({ prompt, systemInstruction, responseJson: true, task: 'social_post', timeoutMs: 60000 });
     return {
@@ -698,8 +704,9 @@ ${keyPoints || '(문서 유형에 맞는 표준 항목 구성)'}
     generateSocialPost,
     getSnsConfig,
     saveSnsConfig,
-    publishSocialPost,
-    openSnsSettingsModal: openSnsSettingsModalWithEvents,
+    // 인스타는 우리두리 SNS 봇(WD.sns)으로 게시, 블로그는 반자동(복사 + 글쓰기 열기)
+    publishSocialPost: (o) => (WD.sns ? WD.sns.publishDraft(o) : publishSocialPost(o)),
+    openSnsSettingsModal: (cb) => (WD.sns ? WD.sns.openSettings(cb) : openSnsSettingsModalWithEvents(cb)),
     testConnection,
     openSettingsModal,
   };
