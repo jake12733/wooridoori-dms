@@ -172,7 +172,9 @@
     form.addEventListener('submit', async (e) => {
       e.preventDefault(); if (busy) return;
       const text = form.prompt.value.trim(); if (!text) return;
-      const ms = activeMentions();
+      // 자동완성으로 고른 @문서 + 직접 입력·붙여넣은 @[문서 제목]도 인식
+      const ms = [...activeMentions()];
+      (D.resolveMentions ? D.resolveMentions(text) : []).forEach((m) => { if (/^@\[/.test('@[' + m.mention + ']') && text.includes('@[' + m.mention + ']') && !ms.some((x) => x.id === m.id)) ms.push({ id: m.id, title: m.title }); });
       const pj = parent ? (WD.db.aiJobs || []).find((j) => j.id === parent) : null;
       // 이어서 수정: 칩이 켜져 있고, 새 대상(@·선택·첨부)이 없고, 후속 표현이거나 짧은 요청일 때
       const useChain = !!(pj && pj.status === 'REVIEW_NEEDED' && !ms.length && !form.target.value && !file && !/(새로|신규|새\s*문서|다른\s*문서)/.test(text) && (FOLLOW_RE.test(text) || text.length <= 30));
