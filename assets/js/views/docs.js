@@ -482,6 +482,7 @@
           </div>
         </div>
         <div class="doc-actions">
+          <a class="btn ghost" href="#/ai?tab=docai&doc=${d.id}" title="이 문서를 한 줄 명령으로 수정·검토 (원본 보존, 승인 후 새 버전)">${I('sparkles')} 한 줄 AI</a>
           ${wfBtns.join('')}
           <div class="dd"><button class="btn ghost icon-only" data-dd="more" aria-label="더보기">⋯</button>
             <div class="dd-menu right" data-ddm="more">

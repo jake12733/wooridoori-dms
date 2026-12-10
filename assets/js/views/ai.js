@@ -28,7 +28,7 @@
   };
 
   V.ai = (el, params, query, u) => {
-    const tab = ['chat', 'autodoc', 'sns'].includes(query.tab) ? query.tab : 'chat';
+    const tab = ['chat', 'docai', 'autodoc', 'sns'].includes(query.tab) ? query.tab : 'chat';
     const chatKey = `wd_ai_chat_${u.id}`;
     const writable = WD.db.folders.filter((f) => WD.sec.folderAccess(f, u) === 'edit');
     const today = WD.ymd();
@@ -50,7 +50,7 @@
       <div class="page-head">
         <div>
           <h1>${I('sparkles')} 우리두리 AI</h1>
-          <p class="muted">자체 사내 AI 비서 · 자동 문서 제작 · 인스타/블로그 자동 작성 및 업로드</p>
+          <p class="muted">자체 사내 AI 비서 · 한 줄 문서 수정·작성·검토 · 자동 문서 제작 · 인스타/블로그 자동 작성 및 업로드</p>
         </div>
         <div class="row gap-s wrap">
           <span class="tag" data-ai-status>상태 확인 중</span>
@@ -67,6 +67,7 @@
 
       <div class="tabs mb-s" role="tablist">
         <button type="button" class="tab ${tab === 'chat' ? 'active' : ''}" data-ai-tab="chat">${I('sparkles', 'xs')} AI 채팅 (답변 · 사고)</button>
+        <button type="button" class="tab ${tab === 'docai' ? 'active' : ''}" data-ai-tab="docai">${I('pen', 'xs')} 한 줄 문서 AI <em>NEW</em></button>
         <button type="button" class="tab ${tab === 'autodoc' ? 'active' : ''}" data-ai-tab="autodoc">${I('doc', 'xs')} 자동 문서 제작</button>
         <button type="button" class="tab ${tab === 'sns' ? 'active' : ''}" data-ai-tab="sns">${I('megaphone', 'xs')} 인스타 · 블로그</button>
       </div>
@@ -93,6 +94,9 @@
           </form>
         </div>
       </section>
+
+      <!-- 1-2. 한 줄 문서 AI (수정 · 신규 · 검토) — views/docai.js -->
+      <section class="ai-panel ${tab === 'docai' ? '' : 'hidden'}" data-ai-pane="docai"><div id="docai-root"></div></section>
 
       <!-- 2. 자동 문서 제작 시스템 -->
       <section class="ai-panel ${tab === 'autodoc' ? '' : 'hidden'}" data-ai-pane="autodoc">
@@ -183,6 +187,8 @@
       setupBanner?.classList.toggle('hidden', !!st.configured);
     };
     refreshStatus();
+
+    if (V.docaiPanel) { try { V.docaiPanel(el.querySelector('#docai-root'), query, u); } catch (e) { el.querySelector('#docai-root').innerHTML = `<div class="alert alert-danger">${I('alert')}<span>한 줄 문서 AI를 불러오지 못했습니다: ${esc(e.message)}</span></div>`; } }
 
     el.querySelector('[data-open-api]').addEventListener('click', () => WD.gemini.openSettingsModal(refreshStatus));
     el.querySelector('[data-open-api-banner]')?.addEventListener('click', () => WD.gemini.openSettingsModal(refreshStatus));
