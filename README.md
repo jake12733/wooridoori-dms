@@ -7,6 +7,7 @@
 처음 접속하면 **최초 설정** 화면에서 최고 관리자(대표) 계정을 만들고, 실장·직원 계정은 최고 관리자가 [인사·계정 관리]에서 이메일로 발급합니다. 샘플 데이터는 없습니다.
 
 ## 주요 기능
+- **한 줄 문서 AI (NEW)**: "12월 결과보고서 참여 인원 48명으로 고치고 합계 맞춰 줘"처럼 한 줄로 수정·신규 작성·검토. 5개 스킬(의도·대상 라우터 / 조합 표준 양식·규정 / 파싱·채우기 / Diff·교차검증 / 버전·승인·감사로그), Claude Haiku·Sonnet·Opus 역할 분담 + Prompt Caching, Upstage 문서 파싱(선택), 합계·단가×수량·날짜·요일·필수 항목·개인정보 코드 검증. 결과는 원본을 덮어쓰지 않고 `검토 필요`로 저장 → 승인 시 새 버전. 자세히: [docs/DOCAI.md](docs/DOCAI.md)
 - **대표·관리자 동일 최고 권한**: `happydrawing2@naver.com`=대표(ceo), `yunt59894@gmail.com`=관리자(admin)로 이메일 고정(DB 값과 무관), 그 외는 DB role, 미지정은 staff. 최고 권한은 대시보드·결재·대표 전용·계정 관리·계약서·근태 통계·다운로드 전부 가능
 - **직원 화면 미리보기**: 대표·관리자가 실제 권한은 유지한 채 직원/실장 화면으로 전환해 확인 (미리보기 중 저장·발송 차단)
 - **오피스형 에디터 + 원클릭 발송**: 엑셀형(#1D6F42)·워드형(#2B579A)·한글형(아이보리) 리본, 발송 대상(직급/직원 다중) 선택 후 원클릭 저장·발송, 알림함에 누가·누구에게·어떤 문서·몇 시 기록
@@ -29,5 +30,7 @@
 - [docs/schema.sql](docs/schema.sql) — PostgreSQL 스키마 · RLS · 트리거 · 퇴사 프로시저
 - [docs/security-rules.md](docs/security-rules.md) — 다운로드 차단 · 감사 로그 · 퇴사자 통제 규칙
 - [server/](server/) — 운영 전환용 API 레퍼런스 (Node/Express)
+- [docs/DOCAI.md](docs/DOCAI.md) — 한 줄 문서 AI 설계 · Claude/Upstage 연동 · pgvector 스키마 · 도입 순서
+- [workers/docai-proxy.js](workers/docai-proxy.js) — Claude + Upstage 키를 숨기는 Cloudflare Worker 프록시
 
 > 현재 버전은 서버 없이 브라우저 저장소(localStorage·IndexedDB)에 저장되므로 한 브라우저(PC) 기준으로 동작합니다. 여러 PC에서 함께 쓰려면 서버(DB) 연동이 필요합니다. 실제 반출 차단의 최종 방어선은 서버 권한 검증이며, 운영 시 `server/` + `docs/schema.sql` 구성을 사용하세요.
