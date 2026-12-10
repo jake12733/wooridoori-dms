@@ -4,7 +4,9 @@
  * 역할: 브라우저에 API 키를 두지 않고 Claude API + Upstage Document Parse를 대리 호출
  *   POST /messages  → Anthropic Messages API (모델 허용 목록 · max_tokens 상한 · Prompt Caching 그대로 전달)
  *   POST /parse     → Upstage Document Parse (PDF·스캔·이미지·HWP/HWPX·DOCX·XLSX → HTML/Markdown)
+ *   POST /ocr       → NAVER CLOVA OCR 영수증 특화 모델 (선택 · 응답 형식 실연동 전 검증 필요)
  *   GET  /health    → 어떤 키가 설정됐는지 (키 값은 노출 안 함)
+ *   ※ /messages는 tools · tool_choice도 그대로 전달 → 우리두리 AI 채팅의 문서 에이전트(도구 호출)가 동작
  *
  * 배포 (무료 플랜 가능):
  * 1. Cloudflare 대시보드 → Workers & Pages → Create Worker → 이 코드 붙여넣기 → Deploy
@@ -15,6 +17,8 @@
  *    Text    ALLOWED_MODELS    = claude-haiku-5-5,claude-sonnet-5-5,claude-opus-5-5  (선택)
  *    Text    MAX_TOKENS        = 16000  (선택)
  *    Text    UPSTAGE_MODE      = auto   (standard | enhanced | auto, 선택)
+ *    Text    CLOVA_OCR_URL     = https://xxxx.apigw.ntruss.com/custom/v1/.../document/receipt  (선택: 영수증 인식)
+ *    Secret  CLOVA_OCR_SECRET  = (CLOVA OCR 도메인의 Secret Key, 선택)
  * 3. Worker 주소(https://xxx.workers.dev)를 DMS → AI → 한 줄 문서 AI → [엔진·양식 설정] → 프록시 주소에 입력
  *
  * 주의: 정적 사이트라 Origin 검사만으로는 완벽한 차단이 아닙니다. Cloudflare의 Rate Limiting 규칙
@@ -55,7 +59,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
-    if (path === '/health') return json({ ok: true, claude: !!env.ANTHROPIC_API_KEY, upstage: !!env.UPSTAGE_API_KEY }, 200, headers);
+    if (path === '/health') return json({ ok: true, claude: !!env.ANTHROPIC_API_KEY, upstage: !!env.UPSTAGE_API_KEY, clova: !!(env.CLOVA_OCR_URL && env.CLOVA_OCR_SECRET) }, 200, headers);
     if (!ok) return json({ error: { message: 'Origin not allowed' } }, 403, headers);
     if (request.method !== 'POST') return json({ error: { message: 'Method Not Allowed' } }, 405, headers);
     const ip = request.headers.get('CF-Connecting-IP') || 'x';
@@ -75,6 +79,9 @@ export default {
           messages: req.messages,
         };
         if (req.temperature !== undefined) body.temperature = req.temperature;
+        // 도구 호출(Tool use): 문서 검색·읽기·초안 생성 도구 정의를 그대로 전달 (최대 20개)
+        if (Array.isArray(req.tools) && req.tools.length) body.tools = req.tools.slice(0, 20);
+        if (req.tool_choice && typeof req.tool_choice === 'object') body.tool_choice = req.tool_choice;
         const up = await fetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': env.ANTHROPIC_VERSION || '2023-06-01' },
@@ -101,6 +108,39 @@ export default {
         const data = await up.json().catch(() => ({}));
         if (!up.ok) return json({ error: { message: data?.error?.message || data?.message || `Upstage ${up.status}` } }, up.status, headers);
         return json({ html: data?.content?.html || '', markdown: data?.content?.markdown || '', pages: data?.usage?.pages || null, model: data?.model || 'document-parse' }, 200, headers);
+      }
+
+      /* ---------- NAVER CLOVA OCR (영수증 특화) ---------- */
+      if (path === '/ocr') {
+        if (!env.CLOVA_OCR_URL || !env.CLOVA_OCR_SECRET) return json({ error: { message: 'CLOVA_OCR_URL / CLOVA_OCR_SECRET is not configured.' } }, 501, headers);
+        const form = await request.formData();
+        const file = form.get('document');
+        if (!file || typeof file === 'string') return json({ error: { message: 'document file is required' } }, 400, headers);
+        if (file.size > 10 * 1024 * 1024) return json({ error: { message: 'File too large (max 10MB)' } }, 413, headers);
+        const buf = new Uint8Array(await file.arrayBuffer());
+        let bin = ''; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+        const ext = ((file.name || '').split('.').pop() || 'jpg').toLowerCase();
+        const fmt = ext === 'jpeg' ? 'jpg' : ['jpg', 'png', 'pdf', 'tif', 'tiff'].includes(ext) ? ext : 'jpg';
+        const up = await fetch(env.CLOVA_OCR_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-OCR-SECRET': env.CLOVA_OCR_SECRET },
+          body: JSON.stringify({ version: 'V2', requestId: crypto.randomUUID(), timestamp: Date.now(), images: [{ format: fmt, name: 'receipt', data: btoa(bin) }] }),
+        });
+        const data = await up.json().catch(() => ({}));
+        if (!up.ok) return json({ error: { message: data?.message || 'CLOVA ' + up.status } }, up.status, headers);
+        // 영수증 모델 응답 → 공통 형식 (필드 경로는 CLOVA 영수증 API 문서 기준, 실연동 시 확인 필요)
+        const r = data?.images?.[0]?.receipt?.result || {};
+        const v = (x) => x?.formatted?.value ?? x?.text ?? null;
+        const n = (x) => { const s = v(x); return s == null ? null : Number(String(s).replace(/[^\d.-]/g, '')) || null; };
+        const d = r.paymentInfo?.date?.formatted || {};
+        const items = (r.subResults || []).flatMap((s) => s.items || []).map((it) => ({ name: v(it.name) || '', qty: n(it.count) || 1, amount: n(it.price?.price) }));
+        const receipt = {
+          date: d.year && d.month && d.day ? d.year + '-' + String(d.month).padStart(2, '0') + '-' + String(d.day).padStart(2, '0') : null,
+          vendor: v(r.storeInfo?.name) || '', bizNo: v(r.storeInfo?.bizNum), items,
+          supply: null, vat: n(r.totalPrice?.vat || r.subTotal?.[0]?.taxPrice?.[0]), total: n(r.totalPrice?.price),
+          payMethod: r.paymentInfo?.cardInfo ? '카드' : '', category: '기타',
+        };
+        return json({ receipt, inferResult: data?.images?.[0]?.inferResult || null }, 200, headers);
       }
 
       return json({ error: { message: 'Not Found' } }, 404, headers);
