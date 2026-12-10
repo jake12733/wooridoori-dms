@@ -44,6 +44,7 @@
           '<div class="dai-ctx" data-dai-ctx></div>' +
           '<div class="dai-input"><div class="dai-ta-wrap"><textarea name="prompt" rows="2" required placeholder="예) @12월 결과보고서 참여 인원 48명으로 고치고 합계 맞춰 줘  /  겨울방학 안내문 새로 써 줘  /  정산서 검토해 줘"></textarea><div class="dai-mention hidden" data-dai-mention></div></div>' +
           '<button type="submit" class="btn primary lg" data-dai-go>' + I('sparkles') + ' 실행</button></div>' +
+          '<div class="dai-hints" data-dai-hints></div>' +
           '<div class="dai-opts">' +
             '<label class="fld"><span>대상 문서</span><select name="target"><option value="">자동으로 찾기 (또는 @문서)</option>' + visible.slice(0, 150).map((d) => '<option value="' + d.id + '" ' + (query.doc === d.id ? 'selected' : '') + '>' + esc(d.title) + ' · ' + esc(WD.ui.KIND_LABEL?.[d.kind] || d.kind) + ' v' + d.version + '</option>').join('') + '</select></label>' +
             '<label class="fld"><span>새 문서 저장 위치</span><select name="folder">' + writable.map((f) => '<option value="' + f.id + '">' + (f.ceoOnly ? '🔒 ' : '') + esc(WD.folderPath(f.id)) + '</option>').join('') + '</select></label>' +
@@ -61,6 +62,8 @@
         '<button type="button" class="dai-tool" data-tool="minutes">' + I('megaphone') + '<b>회의 받아쓰기 → 회의록</b><small>음성 인식 또는 녹취록 붙여넣기</small></button>' +
         '<button type="button" class="dai-tool" data-tool="deadline">' + I('calendar') + '<b>서류 마감 캘린더</b><small>D-14·D-7·D-1 알림 · 초안 미리 만들기</small></button>' +
         '<button type="button" class="dai-tool" data-tool="regs">' + I('audit') + '<b>규정·지침 근거</b><small>색인된 문서 ' + regCount + '건 · 검토 시 조항 인용</small></button>' +
+        '<button type="button" class="dai-tool" data-tool="kb">' + I('search') + '<b>지식 베이스 질문</b><small>조합 문서·용어집에서 찾아 출처와 함께 답변</small></button>' +
+        (isTop ? '<button type="button" class="dai-tool dai-tool-learn" data-tool="learn">' + I('sparkles') + '<b>AI 학습 센터</b><small>피드백·자체 학습·파인튜닝·평가·자동화·하네스</small></button>' : '') +
         (isTop ? '<button type="button" class="dai-tool" data-tool="test">' + I('check') + '<b>자가 진단</b><small>검증 규칙 회귀 테스트</small></button>' : '') +
       '</div>' +
       '<ol class="dai-steps" data-dai-steps>' + STEPS.map((s, i) => '<li data-step="' + (i + 1) + '"><span class="dai-num">' + (i + 1) + '</span><div><b>' + s + '</b><small>대기</small></div></li>').join('') + '</ol>' +
@@ -184,8 +187,25 @@
     });
     drawThread(); drawCtx();
 
+    /* ---- ⑤ 프롬프트 도우미: 입력하는 동안 빠진 정보 안내 + [AI로 다듬기] ---- */
+    const hintEl = $('[data-dai-hints]'); let hintT = null;
+    const drawHints = () => {
+      if (!D.lintPrompt || !hintEl) return;
+      const t = form.prompt.value.trim(); if (t.length < 3) { hintEl.innerHTML = ''; return; }
+      const r = D.lintPrompt(t, { hasTarget: !!form.target.value || activeMentions().length > 0, hasFile: !!file });
+      hintEl.innerHTML = (r.hints.length ? r.hints.map((h) => '<span class="dai-hint ' + h.lv + '">' + I(h.lv === 'high' ? 'alert' : 'eye', 'xs') + ' ' + esc(h.msg) + '</span>').join('') : '<span class="dai-hint ok">' + I('check', 'xs') + ' 요청이 구체적입니다' + (r.docType ? ' · ' + esc(r.docType) + ' 양식 적용' : '') + '</span>') +
+        (r.hints.length ? '<button type="button" class="btn sm ghost" data-improve>' + I('sparkles', 'xs') + ' AI로 다듬기</button>' : '');
+      hintEl.querySelector('[data-improve]')?.addEventListener('click', async (ev) => {
+        const b = ev.currentTarget; b.disabled = true; b.innerHTML = I('refresh', 'spin') + ' 다듬는 중';
+        try { const out = await D.improvePrompt(form.prompt.value); form.prompt.value = out.prompt; drawHints(); WD.ui.toast(out.missing.length ? '빈칸(' + out.missing.join(', ') + ')을 채운 뒤 실행하세요.' : '요청을 다듬었습니다. 확인 후 실행하세요.'); }
+        catch (err) { WD.ui.toast(err.message, 'error'); b.disabled = false; }
+      });
+    };
+    form.prompt.addEventListener('input', () => { clearTimeout(hintT); hintT = setTimeout(drawHints, 300); });
+    form.target.addEventListener('change', drawHints);
+
     /* ---- 도구 ---- */
-    root.querySelectorAll('[data-tool]').forEach((b) => b.addEventListener('click', () => ({ receipt: openReceipt, minutes: openMinutes, deadline: openDeadlines, regs: openRegs, test: openSelfTest })[b.dataset.tool]()));
+    root.querySelectorAll('[data-tool]').forEach((b) => b.addEventListener('click', () => ({ receipt: openReceipt, minutes: openMinutes, deadline: openDeadlines, regs: openRegs, test: openSelfTest, kb: () => V.docaiKbAsk && V.docaiKbAsk(), learn: () => V.docaiLearnCenter && V.docaiLearnCenter(u) })[b.dataset.tool]()));
     function sheetOptions() { return visible.filter((d) => d.kind === 'sheet' && WD.sec.canEdit(d, u)).map((d) => '<option value="' + d.id + '">' + esc(d.title) + ' v' + d.version + '</option>').join(''); }
     function folderOpts(sel) { return writable.map((f) => '<option value="' + f.id + '" ' + (f.id === sel ? 'selected' : '') + '>' + esc(WD.folderPath(f.id)) + '</option>').join(''); }
     function openReceipt() {
@@ -305,6 +325,7 @@
           ${job.chainDepth ? `<span class="tiny muted">이어서 수정 ${job.chainDepth}차</span>` : ''}
           ${nH && canDo ? `<span class="tiny t-danger">위험 ${nH}건이 있습니다. 확인 후 적용하세요.</span>` : ''}
         </div>
+        ${D.rate ? `<div class="dai-rate" data-rate-bar>${rateHTML(job)}</div>` : ''}
       </div>`;
       // 탭
       resEl.querySelectorAll('[data-rt]').forEach((b) => b.addEventListener('click', () => {
@@ -334,6 +355,13 @@
           else if (err.code !== 'STALE') WD.ui.toast(err.message, 'error');
         } finally { b.disabled = false; }
       });
+      const bindRate = () => resEl.querySelectorAll('[data-rate]').forEach((b) => b.addEventListener('click', async () => {
+        const v = +b.dataset.rate; let note = '';
+        if (v < 0 && WD.ui.prompt) { note = await WD.ui.prompt('아쉬운 점', '무엇이 아쉬웠나요? (선택 · 4자 이상이면 교정 노트 후보로 저장)', { placeholder: '예) 문장이 너무 딱딱함 / 표 대신 문단으로', textarea: true }); if (note === null || note === false) return; }
+        try { D.rate(job.id, { value: v, note: typeof note === 'string' ? note : '' }); resEl.querySelector('[data-rate-bar]').innerHTML = rateHTML(job); bindRate(); WD.ui.toast(v > 0 ? '좋아요로 기록했습니다. 승인되면 다음 작성 때 참고 사례가 됩니다.' : '기록했습니다. 학습 데이터에서 제외되고 교정 노트 후보가 됩니다.'); }
+        catch (err) { WD.ui.toast(err.message, 'error'); }
+      }));
+      bindRate();
       resEl.querySelector('[data-chain-here]')?.addEventListener('click', () => { parent = job.id; drawCtx(); form.prompt.focus(); form.scrollIntoView({ behavior: 'smooth', block: 'center' }); });
       resEl.querySelector('[data-open-next]')?.addEventListener('click', (ev) => openJob(ev.currentTarget.dataset.openNext));
       resEl.querySelector('[data-revert]')?.addEventListener('click', async () => {
@@ -346,6 +374,13 @@
         try { D.rejectJob(job.id, typeof reason === 'string' ? reason : ''); WD.ui.toast('반려했습니다. 원본은 그대로입니다.' + (typeof reason === 'string' && reason.trim().length >= 4 ? ' 사유는 교정 노트에 기록되어 다음 작성에 반영됩니다.' : '')); renderJobs(); renderResult((WD.db.aiJobs || []).find((x) => x.id === job.id), pl); }
         catch (err) { WD.ui.toast(err.message, 'error'); }
       });
+    }
+    function rateHTML(job) {
+      const r = D.myRating ? D.myRating(job.id) : null;
+      return '<span class="tiny muted">이 결과 평가 (AI 학습에 쓰임)</span>' +
+        '<button type="button" class="btn sm ' + (r?.value > 0 ? 'success' : 'ghost') + '" data-rate="1">' + I('check', 'xs') + ' 좋아요</button>' +
+        '<button type="button" class="btn sm ' + (r?.value < 0 ? 'warn' : 'ghost') + '" data-rate="-1">' + I('x', 'xs') + ' 아쉬워요</button>' +
+        (r?.note ? '<span class="tiny muted">"' + esc(r.note) + '"</span>' : '');
     }
     function markCells(host, changes) {
       const tbl = host.querySelector('table'); if (!tbl || !changes) return;
