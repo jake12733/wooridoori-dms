@@ -232,7 +232,11 @@ ${types}
     }
     if (!WD.gemini?.call) throw new Error('AI 엔진이 연결되지 않았습니다. [엔진·양식 설정]에서 Claude 프록시를 연결하세요.');
     const parts = [...images.map((im) => ({ inlineData: { mimeType: im.media_type, data: im.data } })), { text: prompt + jsonNote }];
-    const r = await WD.gemini.call({ contents: [{ role: 'user', parts }], prompt, systemInstruction: `${cached}\n\n${system}`, responseJson: json, returnMeta: true, task: `docai_${tier}`, thinking: tier === 'heavy', timeoutMs });
+    // 내장 AI 분당 할당량 초과(429)면 잠시 기다렸다가 최대 2번 다시 시도
+    let r; for (let a = 0; ; a++) {
+      try { r = await WD.gemini.call({ contents: [{ role: 'user', parts }], prompt, systemInstruction: `${cached}\n\n${system}`, responseJson: json, returnMeta: true, task: `docai_${tier}`, thinking: tier === 'heavy', timeoutMs }); break; }
+      catch (err) { if (a >= 2 || !/할당량|Rate Limit|429|RESOURCE_EXHAUSTED/i.test(err.message || '')) throw err; await new Promise((res) => setTimeout(res, 12000 * (a + 1))); }
+    }
     return fin(r.text, r.model || 'gemini', 'gemini-fallback');
   }
 
@@ -426,6 +430,8 @@ ${types}
       const tpls = (WD.db.templates || []).filter((t) => t.kind === 'doc');
       template = tpls.find((t) => docType && t.title.includes(docType.split('·')[0])) || tpls.find((t) => grams(prompt).some((g) => t.title.includes(g))) || null;
     }
+    // 수정·검토는 대상 문서 제목의 유형을 우선 (예: '결과보고서'를 고치며 '예산 집행표'를 언급해도 결과보고서로 판단)
+    if (targets[0] && intent !== 'CREATE') { const byTitle = detectDocType(targets[0].doc.title, p); if (byTitle) docType = byTitle; }
     if (!docType && targets[0]) docType = detectDocType(targets[0].doc.title, p);
     const tier = deep || targets.length > 1 ? 'heavy' : 'main';
     return { intent, via, confidence, docType, targets, refs, template, tier, calls };
@@ -531,8 +537,8 @@ ${types}
     const list = secs.map((s) => `[${s.id}] ${s.head}\n${mask ? maskPII(s.html) : s.html}`).join('\n\n');
     const r = await llm({
       tier, json: true, maxTokens: 12000,
-      system: `작업: 긴 문서의 섹션 단위 수정(EDIT). 문서 유형: ${docType || '일반'}. 요청과 관련된 섹션만 바꾼다. 표의 합계가 연동되면 그 표가 있는 섹션도 함께 바꾼다. 바꾸지 않는 섹션은 출력하지 않는다.`,
-      prompt: `[수정 요청]\n${prompt}\n\n[문서 제목] ${title || ''}\n${data || ''}${regs || ''}\n[섹션 목록]\n${list}\n\nJSON 형식: {"ops":[{"section":"S2","action":"replace|insert_after|delete","html":"새 섹션 HTML(제목 태그 포함)"}],"changes":["바꾼 내용"],"checks":["사람이 확인할 점"]}`,
+      system: `작업: 긴 문서의 섹션 단위 수정(EDIT). 문서 유형: ${docType || '일반'}. 요청과 관련된 섹션만 바꾼다. 요청에 직접 적힌 값과, 그 값 때문에 계산상 반드시 바뀌는 합계·소계만 고친다. 수량·단가·다른 항목 금액 등은 관련 있어 보여도 바꾸지 말고 확인 사항에 '함께 바꿀지 확인: …'으로 남긴다. 숫자 표기(쉼표·단위)와 문장은 원문 형식을 그대로 유지한다. 바꾸지 않는 섹션은 출력하지 않는다.`,
+      prompt: `[수정 요청]\n${prompt}\n\n[수정 범위 규칙 — 반드시 지킬 것]\n요청에 직접 적힌 값과, 그 값 때문에 계산상 반드시 바뀌는 합계·소계만 고친다. 수량·단가·다른 항목 금액 등은 관련 있어 보여도 바꾸지 말고 확인 사항에 '함께 바꿀지 확인: …'으로 남긴다. 숫자 표기(쉼표·단위)와 문장은 원문 형식을 그대로 유지한다.\n\n[문서 제목] ${title || ''}\n${data || ''}${regs || ''}\n[섹션 목록]\n${list}\n\nJSON 형식: {"ops":[{"section":"S2","action":"replace|insert_after|delete","html":"새 섹션 HTML(제목 태그 포함)"}],"changes":["바꾼 내용"],"checks":["사람이 확인할 점"]}`,
     });
     const ops = Array.isArray(r.data?.ops) ? r.data.ops : [];
     const out = secs.map((s) => ({ ...s, after: [] }));
@@ -556,8 +562,8 @@ ${types}
     const body = mask ? maskPII(src.html || src.markdown) : (src.html || src.markdown);
     const r = await llm({
       tier, maxTokens: 16000,
-      system: `작업: 기존 문서 수정(EDIT). 문서 유형: ${docType || '일반'}. 요청된 부분만 고치고 나머지 문장·표·수치는 그대로 둔다. 표의 합계·소계가 바뀌는 수치와 연동되면 함께 맞춘다.`,
-      prompt: `[수정 요청]\n${prompt}\n\n[문서 제목] ${title || ''}\n${data || ''}${regs || ''}\n[원문 ${src.html ? 'HTML' : '텍스트'}]\n${body}\n\n아래 형식 그대로 출력하라.\n<<<HTML\n(수정 완료된 전체 문서 HTML)\nHTML>>>\n<<<CHANGES\n- 바꾼 내용 한 줄씩\nCHANGES>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳 등), 없으면 비움\nCHECK>>>`,
+      system: `작업: 기존 문서 수정(EDIT). 문서 유형: ${docType || '일반'}. 요청된 부분만 고치고 나머지 문장·표·수치는 그대로 둔다. 요청에 직접 적힌 값과, 그 값 때문에 계산상 반드시 바뀌는 합계·소계만 고친다. 수량·단가·다른 항목 금액 등은 관련 있어 보여도 바꾸지 말고 확인 사항에 '함께 바꿀지 확인: …'으로 남긴다. 숫자 표기(쉼표·단위)와 문장은 원문 형식을 그대로 유지한다.`,
+      prompt: `[수정 요청]\n${prompt}\n\n[수정 범위 규칙 — 반드시 지킬 것]\n요청에 직접 적힌 값과, 그 값 때문에 계산상 반드시 바뀌는 합계·소계만 고친다. 수량·단가·다른 항목 금액 등은 관련 있어 보여도 바꾸지 말고 확인 사항에 '함께 바꿀지 확인: …'으로 남긴다. 숫자 표기(쉼표·단위)와 문장은 원문 형식을 그대로 유지한다.\n\n[문서 제목] ${title || ''}\n${data || ''}${regs || ''}\n[원문 ${src.html ? 'HTML' : '텍스트'}]\n${body}\n\n아래 형식 그대로 출력하라.\n<<<HTML\n(수정 완료된 전체 문서 HTML)\nHTML>>>\n<<<CHANGES\n- 바꾼 내용 한 줄씩\nCHANGES>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳 등), 없으면 비움\nCHECK>>>`,
     });
     const html = sanitizeHtml(stripFences(between(r.text, 'HTML') || r.text));
     if (!html) throw new Error('AI가 수정본을 만들지 못했습니다. 요청을 조금 더 구체적으로 적어 주세요.');
@@ -654,13 +660,13 @@ ${types}
     const A = String(beforeText || '').split('\n').map((s) => s.trim()).filter(Boolean);
     const B = String(afterText || '').split('\n').map((s) => s.trim()).filter(Boolean);
     const ops = lcsPairs(A, B) || [...A.map((x) => ['-', x]), ...B.map((x) => ['+', x])];
-    const rows = []; let added = 0, removed = 0, changed = 0; const numChanges = [];
+    const rows = []; let added = 0, removed = 0, changed = 0; const numChanges = []; const numDetail = [];
     const sim = (a, b) => { const ga = new Set(grams(a)), gb = grams(b); if (!ga.size || !gb.length) return 0; let n = 0; gb.forEach((g) => { if (ga.has(g)) n++; }); return (2 * n) / (ga.size + gb.length); };
     const pushChg = (x, y) => {
       changed++; rows.push({ t: 'chg', html: wordDiffHtml(x, y) });
       const na = (x.match(/\d[\d,.]*/g) || []), nb = (y.match(/\d[\d,.]*/g) || []);
       const pairs = lcsPairs(na, nb) || []; let pend = [];
-      pairs.forEach(([po, pv]) => { if (po === '-') pend.push(pv); else if (po === '+' && pend.length) numChanges.push(`${pend.shift()} → ${pv}`); else if (po === '+') numChanges.push(`(추가) ${pv}`); });
+      pairs.forEach(([po, pv]) => { if (po === '-') pend.push(pv); else if (po === '+' && pend.length) { const fr = pend.shift(); numChanges.push(`${fr} → ${pv}`); numDetail.push({ from: fr, to: pv, line: y }); } else if (po === '+') numChanges.push(`(추가) ${pv}`); });
       pend.forEach((v) => numChanges.push(`${v} → (삭제)`));
     };
     for (let k = 0; k < ops.length; k++) {
@@ -676,7 +682,7 @@ ${types}
       dels.forEach((x2, di) => { if (matchOf.has(di)) pushChg(x2, adds[matchOf.get(di)]); else { removed++; rows.push({ t: 'del', html: `<del>${esc(x2)}</del>` }); } });
       adds.forEach((y, ai) => { if (!addUsed.has(ai)) { added++; rows.push({ t: 'add', html: `<ins>${esc(y)}</ins>` }); } });
     }
-    return { rows, added, removed, changed, numChanges, total: added + removed + changed };
+    return { rows, added, removed, changed, numChanges, numDetail, total: added + removed + changed };
   }
 
   // ---------- 코드 검증 (규칙 기반, AI와 무관하게 항상 실행) ----------
@@ -724,18 +730,22 @@ ${types}
   function checkDates(text, baseYear, dates = []) {
     const out = []; const styles = new Set(); const seen = new Set();
     const re = /(?:(\d{4})\s*(?:년|[.\-/])\s*)?(\d{1,2})\s*(?:월|[.\-/])\s*(\d{1,2})\s*일?\.?\s*(?:\(\s*([일월화수목금토])(?:요일)?\s*\))?/g;
-    let m;
+    let m; let lastY = null; let lastYAt = -1;
     while ((m = re.exec(text))) {
       const [all, y, mo, d, wd] = m;
+      if (y) { lastY = +y; lastYAt = m.index; }
       if (!y && !/월/.test(all)) continue; // "3.5" 같은 숫자 오탐 방지: 연도 없으면 "M월 D일"만
       if (y && !/[년.\-/]/.test(all)) continue;
-      const Y = +(y || baseYear), M = +mo, D = +d;
+      // 연도 미기재: 같은 줄 앞쪽(120자 이내)에 연도가 있으면 그 연도를 이어받음 (예: 2027년 1월 6일 ~ 1월 22일)
+      const inherit = !y && lastY && m.index - lastYAt < 120 && !text.slice(lastYAt, m.index).includes('\n');
+      const Y = +(y || (inherit ? lastY : baseYear)), M = +mo, D = +d;
       if (Y < 1990 || Y > 2100) continue;
       styles.add(/년/.test(all) ? '년월일' : /-/.test(all) ? 'YYYY-MM-DD' : /\//.test(all) ? 'YYYY/MM/DD' : /\./.test(all) ? 'YYYY. MM. DD.' : '월일');
       const key = `${Y}-${M}-${D}-${wd || ''}`; if (seen.has(key)) continue; seen.add(key);
       const dt = new Date(Y, M - 1, D);
       if (M < 1 || M > 12 || dt.getMonth() !== M - 1 || dt.getDate() !== D) { out.push({ sev: 'high', cat: '날짜 오류', msg: `존재하지 않는 날짜: "${all.trim()}"`, fix: '날짜를 다시 확인' }); continue; }
       dates.push({ Y, M, D, raw: all.trim(), dow: dt.getDay() });
+      if (wd && WD_KO[dt.getDay()] !== wd && !y && !inherit && [baseYear + 1, baseYear - 1].some((yy) => WD_KO[new Date(yy, M - 1, D).getDay()] === wd)) { const yy = [baseYear + 1, baseYear - 1].find((z) => WD_KO[new Date(z, M - 1, D).getDay()] === wd); out.push({ sev: 'low', cat: '연도 미기재', msg: `"${all.trim()}" — 연도가 없어 ${yy}년으로 보면 요일이 맞습니다.`, fix: `연도(${yy}년)를 함께 적기` }); continue; }
       if (wd && WD_KO[dt.getDay()] !== wd) out.push({ sev: 'high', cat: '요일 불일치', msg: `"${all.trim()}" — ${Y}년 ${M}월 ${D}일은 ${WD_KO[dt.getDay()]}요일입니다${y ? '' : ` (연도 미기재 → ${Y}년 기준)`}`, fix: `(${WD_KO[dt.getDay()]})로 수정` });
     }
     // 기간 역전 (A ~ B)
@@ -929,6 +939,12 @@ ${types}
       if (beforeText != null && result.kind !== 'sheet') diff = textDiff(beforeText, afterText);
       if (result.kind === 'sheet') diff = { cells: result.cellChanges, total: result.cellChanges.length, numChanges: result.cellChanges.filter((c) => num(c.before) !== null || num(c.after) !== null).map((c) => c.cell + ': ' + (c.before || '(빈칸)') + ' → ' + c.after) };
       codeIssues = runChecks({ text: afterText, tables: afterTables, docType, before: rt.intent === 'EDIT' ? beforeText : null, p, baseYear, label: '결과' });
+      // 요청 범위 검사: 요청 문장에 없는 숫자로 바뀐 곳(합계·소계 줄 제외)은 '요청 외 변경'으로 표시
+      if (rt.intent === 'EDIT' && diff?.numDetail?.length) {
+        const pn = new Set((String(prompt).match(/\d[\d,.]*/g) || []).map((n) => n.replace(/[,.]$/, '').replace(/,/g, '')));
+        const TOT = /(합\s*계|총\s*계|소\s*계|총\s*액|총\s*금액|^\s*계\b)/;
+        diff.numDetail.filter((c) => !pn.has(String(c.to).replace(/[,.]$/, '').replace(/,/g, '')) && !TOT.test(c.line)).slice(0, 8).forEach((c) => codeIssues.push({ sev: 'mid', cat: '요청 외 변경', msg: `요청에 없는 숫자 변경: "${c.from} → ${c.to}" (${String(c.line).replace(/\s+/g, ' ').slice(0, 40)})`, fix: '의도한 변경인지 확인하고, 아니면 이어서 수정으로 되돌리기' }));
+      }
       reviewTexts = [{ label: rt.intent === 'EDIT' ? '수정본' : '신규 초안', text: result.kind === 'sheet' ? sheetToMarkdown(result.sheet) : htmlToMarkdown(result.html) }];
       if (diff?.numChanges?.length) reviewTexts.push({ label: '숫자 변경 내역', text: diff.numChanges.join('\n') });
     }

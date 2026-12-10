@@ -122,15 +122,15 @@
     regIdx = { key, chunks, df, N, docs: docs.length };
     return regIdx;
   }
-  function askRegulation(query, { k = 4, exclude = [] } = {}) {
+  function askRegulation(query, { k = 4, exclude = [], minScore = 0.06 } = {}) {
     const idx = buildRegIndex(); if (!idx.chunks.length) return [];
     const q = new Map(); D.grams(query).forEach((g) => q.set(g, (q.get(g) || 0) + 1));
     let qn = 0; q.forEach((v, g) => { const w = v * Math.log(1 + idx.N / (idx.df.get(g) || 1)); q.set(g, w); qn += w * w; }); qn = Math.sqrt(qn) || 1;
     return idx.chunks.filter((c) => !exclude.includes(c.docId)).map((c) => { let dot = 0; q.forEach((w, g) => { const v = c.tf.get(g); if (v) dot += w * v; }); return { ...c, score: Math.round((dot / (qn * c.norm)) * 1000) / 1000 }; })
-      .filter((c) => c.score >= 0.06).sort((a, b) => b.score - a.score).slice(0, k).map(({ tf, norm, ...c }) => c);
+      .filter((c) => c.score >= minScore).sort((a, b) => b.score - a.score).slice(0, k).map(({ tf, norm, ...c }) => c);
   }
   function regContext({ query, exclude = [], k = 4 }) {
-    const hits = askRegulation(query, { k, exclude });
+    const hits = askRegulation(query, { k, exclude, minScore: 0.12 }); // 자동 첨부는 관련도 높은 조항만
     if (!hits.length) return '';
     return `\n[근거 규정 — 관련 판단에 "근거: 문서명 > 조항"으로 인용]\n${hits.map((h, i) => `(${i + 1}) ${h.title} > ${h.head}\n${h.text}`).join('\n')}\n`;
   }
@@ -374,6 +374,8 @@ ${ctx.recent.length ? `[최근 초안]\n${ctx.recent.map((j) => `- ${j.job_id}: 
     ok('단가×수량 계산 오류 탐지 (3,000×45)', has(i1, '계산식 오류'));
     const i2 = D.runChecks({ text: '일시 2026. 12. 12.(금) / 마감 2026-02-30 / 기간 2026.12.20 ~ 2026.12.10', tables: [], docType: null, baseYear: 2026 });
     ok('요일 불일치 탐지', has(i2, '요일 불일치')); ok('존재하지 않는 날짜 탐지', has(i2, '날짜 오류')); ok('기간 역전 탐지', has(i2, '기간 역전'));
+    const i2b = D.runChecks({ text: '운영 기간 2027년 1월 6일(수) ~ 1월 22일(금)', tables: [], docType: null, baseYear: 2026 });
+    ok('연도 이어받기 (2027년 1월 6일 ~ 1월 22일(금) 정상)', !has(i2b, '요일 불일치'), i2b.map((i) => i.cat).join(','));
     const i3 = D.runChecks({ text: '행사일 2026-05-25(월) 운영', tables: [], docType: '일정표' });
     ok('공휴일 일정 탐지 (2026-05-25 대체공휴일)', has(i3, '공휴일 일정'));
     const i4 = D.runChecks({ text: '우리두리 협동조합 / 900101-1234567 / 1,2500원 / 몇일', tables: [], docType: null });
