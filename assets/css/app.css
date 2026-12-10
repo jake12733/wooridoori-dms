@@ -1133,3 +1133,29 @@ select.sm { padding: 4px 8px; font-size: 12.5px; border-radius: 8px; border: 1px
   .dai-notes { grid-template-columns: 1fr; }
   .dai-jp { max-width: 160px; }
 }
+
+/* ---- 한 줄 문서 AI v2: 대화 스레드 · @멘션 · 이어서 수정 · 도구 ---- */
+.dai-thread { max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin: 4px 0 10px; padding: 10px; background: var(--g0); border: 1px solid var(--g1); border-radius: 12px; }
+.dai-turn { display: flex; flex-direction: column; gap: 4px; }
+.dai-u { align-self: flex-end; max-width: 80%; background: var(--g7); color: #fff; padding: 6px 12px; border-radius: 12px 12px 2px 12px; font-size: 14px; white-space: pre-wrap; }
+.dai-b { align-self: flex-start; max-width: 92%; background: #fff; border: 1px solid var(--line); padding: 6px 10px; border-radius: 12px 12px 12px 2px; font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.dai-b.err { border-color: var(--red); color: var(--red); }
+.dai-ta-wrap { position: relative; flex: 1; display: flex; }
+.dai-ta-wrap textarea { width: 100%; }
+.dai-mention { position: absolute; left: 8px; top: 100%; z-index: 30; min-width: 320px; max-width: 520px; max-height: 280px; overflow-y: auto; background: #fff; border: 1px solid var(--line2); border-radius: 10px; box-shadow: var(--shadow); padding: 4px; }
+.dai-mention button { display: grid; grid-template-columns: 22px 1fr; gap: 0 6px; width: 100%; text-align: left; padding: 6px 8px; border: 0; background: none; border-radius: 8px; cursor: pointer; align-items: center; }
+.dai-mention button small { grid-column: 2; color: var(--muted); font-size: 11px; }
+.dai-mention button.on, .dai-mention button:hover { background: var(--g1); }
+.dai-ctx { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.dai-ctx:empty { display: none; }
+.dai-chip { display: inline-flex; align-items: center; gap: 4px; background: var(--blue-l); color: var(--blue); border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+.dai-chip.chain { background: var(--amber-l); color: var(--amber-d); }
+.dai-chip button { border: 0; background: none; cursor: pointer; color: inherit; padding: 0 0 0 2px; display: inline-flex; }
+.dai-tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.dai-tool { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; cursor: pointer; transition: .15s; color: var(--ink); }
+.dai-tool:hover { border-color: var(--g5); box-shadow: var(--shadow); transform: translateY(-1px); }
+.dai-tool b { font-size: 14px; }
+.dai-tool small { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.dai-reg { border-left: 3px solid var(--g5); padding: 6px 10px; margin-bottom: 8px; background: var(--g0); border-radius: 0 8px 8px 0; }
+.dai-reg p { margin: 4px 0 0; }
+@media (max-width: 720px) { .dai-u, .dai-b { max-width: 100%; } .dai-mention { min-width: 0; left: 0; right: 0; } }
