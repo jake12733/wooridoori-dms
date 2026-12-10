@@ -1,0 +1,101 @@
+# 한 줄 문서 AI (DocAI) — 설계 · 연동 · 운영 가이드
+
+> "프롬프트 한 줄로 서류 수정 · 신규 생성 · 자동 검토"
+> 위치: **AI 메뉴 → [한 줄 문서 AI] 탭**, 또는 문서 화면 상단 **[한 줄 AI]** 버튼(해당 문서가 대상으로 자동 지정)
+
+---
+
+## 1. 5개 스킬 모듈
+
+| # | 스킬 | 하는 일 | 구현 위치 (`assets/js/core/docai.js`) |
+|---|---|---|---|
+| ① | **의도·대상 라우터** | 한 줄을 EDIT / CREATE / REVIEW로 판별 (규칙 우선, 애매하면 Haiku 분류). 대상 문서는 직접 지정 → 따옴표 제목 일치 → TF-IDF 유사도 검색 순으로 자동 연결. "대조/교차/서로 맞는지"면 문서 2건을 묶어 교차검토 | `route()`, `search()` |
+| ② | **조합 표준 양식·규정 매핑** | 공식 기관명, 금지 표기, 사업 유형, 문서 유형별 필수 항목, 문체 규칙을 매 요청 맨 앞 system 블록에 고정 (Prompt Caching 대상). 표준 양식(템플릿)·유사 사례 자동 첨부 | `profile()`, `profileBlock()` · 대표가 [엔진·양식 설정]에서 편집 |
+| ③ | **문서 파싱·템플릿 채우기** | 워드형(HTML)·엑셀형(셀 주소 마크다운)·PDF·DOCX·XLSX·이미지·스캔·HWP/HWPX 원문 추출 → 수정본(HTML 전체 또는 셀 단위 ops) / 신규 초안 생성 | `extractDoc()`, `extractBlob()`, `editHtml()`, `editSheet()`, `createDoc()` |
+| ④ | **Diff · 교차검증** | 문단→단어 2단계 Diff, 숫자 변경 목록, 셀 변경표. **코드 검증**: 합계·소계 = 항목 합, 금액 = 단가×수량, 존재하지 않는 날짜, 요일 불일치, 기간 역전, 날짜 표기 혼용, 필수 항목 누락, 비공식 기관명, 주민번호·휴대전화, 쉼표 오류, 자주 틀리는 맞춤법, 과다 삭제, [확인 필요] 잔존. **AI 정성 검토**: 문맥 오류·규정 위반 소지·문서 간 불일치 | `textDiff()`, `runChecks()`, `aiReview()` |
+| ⑤ | **버전·승인·감사로그** | 결과는 `검토 필요` 상태 작업(Job)으로만 저장 (결과 본문은 IndexedDB). [승인·적용] 시 EDIT → 새 버전 vN+1 (원본 vN 보존), CREATE/파일 수정 → 새 문서(DRAFT). AI가 읽은 뒤 원본이 바뀌면 적용 전 경고. 감사 로그 `AI_RUN` / `AI_APPLY` / `AI_REJECT` / `AI_PROFILE` | `run()`, `applyJob()`, `rejectJob()` |
+
+승인 권한: 작업을 실행한 담당자 본인 또는 대표·관리자. 적용된 문서는 기존 결재 흐름(제출 → 보완 → 승인·잠금)을 그대로 탑니다. 승인·잠금 문서는 AI도 수정하지 못합니다.
+
+## 2. AI API 조합 (역할 분담)
+
+```
+한 줄 입력
+  │
+  ├─ ① 라우팅 ─────────── 규칙 → (애매할 때만) Claude Haiku   [light]
+  ├─ ② 규정 블록 ───────── system[0] + cache_control:ephemeral  (Prompt Caching)
+  ├─ ③ 파싱 ────────────── Upstage Document Parse (프록시)  ─ 없으면 PDF.js / SheetJS / mammoth / 비전 입력
+  │    작성·수정 ────────── Claude Sonnet                       [main]
+  ├─ ④ 코드 검증 ────────── 브라우저 규칙 엔진 (AI 아님, 항상 실행)
+  │    정성 검토 ────────── Claude Sonnet / 교차·정밀 모드는 Claude Opus  [heavy]
+  └─ ⑤ 저장 ────────────── LocalDB(aiJobs) + IndexedDB(결과) + 감사 로그
+                             운영: PostgreSQL + Supabase pgvector (아래 §5)
+```
+
+| 역할 | 기본 모델 ID | 언제 |
+|---|---|---|
+| light | `claude-haiku-5-5` | 의도 분류, 연결 테스트 |
+| main | `claude-sonnet-5-5` | 일반 수정·작성·검토 |
+| heavy | `claude-opus-5-5` | 문서 2건 이상 교차검토, [정밀 모드] |
+
+모델 ID는 [엔진·양식 설정]에서 바꿀 수 있습니다. **Claude 미연결 상태에서도 내장 Gemini로 자동 대체 실행**되므로 바로 써 볼 수 있고, Claude 호출이 일시 오류(429/5xx/네트워크)면 내장 엔진으로 넘어갑니다.
+
+## 3. 연동 방법 (대표·관리자, 1회)
+
+1. Cloudflare → Workers & Pages → Create Worker → `workers/docai-proxy.js` 붙여넣기 → Deploy
+2. Settings → Variables and Secrets
+   - Secret `ANTHROPIC_API_KEY` (필수)
+   - Secret `UPSTAGE_API_KEY` (선택, 표·스캔·HWP 파싱 품질 향상)
+   - Text `ALLOWED_ORIGIN` = `https://jake12733.github.io`
+3. DMS → AI → 한 줄 문서 AI → **[엔진·양식 설정]** → 프록시 주소 입력 → [연결 테스트] → 저장
+4. Cloudflare Rate Limiting 규칙(IP당 분당 30회 등) + Anthropic 콘솔 월 사용 한도 설정 권장
+
+> 테스트 목적이라면 설정 창의 "이 브라우저에만 Claude API 키 직접 입력"도 가능하지만, 운영에서는 반드시 프록시를 쓰세요. 코드·DB에는 키가 저장되지 않습니다.
+
+## 4. 보안 · 개인정보
+
+- AI 전송 전 주민등록번호·카드번호 기본 마스킹 (체크 해제 가능)
+- 열람 권한이 있는 문서만 검색·전송 (`WD.api.documents.visible()` + `WD.sec.canEdit`)
+- 직원 화면 미리보기 중에는 실행·적용 차단
+- 모든 실행·승인·반려·설정 변경은 감사 로그에 기록
+- 기능 코드는 `WD.docai` 모듈 하나로 분리: 기관 고유값은 `profile`(DB)에만 있으므로 다른 기관에 같은 모듈을 그대로 이식 가능
+
+## 5. 운영 전환: 검색·저장 (Supabase + pgvector)
+
+```sql
+create extension if not exists vector;
+
+create table doc_chunks (
+  id bigserial primary key,
+  document_id uuid references documents(id) on delete cascade,
+  version int not null,
+  doc_type text,
+  status text,                -- APPROVED 문서 우선 검색
+  chunk text not null,
+  embedding vector(1024),
+  created_at timestamptz default now()
+);
+create index on doc_chunks using hnsw (embedding vector_cosine_ops);
+
+create table ai_jobs (
+  id uuid primary key default gen_random_uuid(),
+  actor_id uuid references users(id),
+  prompt text not null,
+  intent text check (intent in ('EDIT','CREATE','REVIEW')),
+  target_document_id uuid references documents(id),
+  base_version int,
+  status text check (status in ('REVIEW_NEEDED','APPLIED','REVIEWED','REJECTED')) default 'REVIEW_NEEDED',
+  score int, high_count int, payload jsonb,       -- 결과·diff·issues·호출 로그
+  usage jsonb, decided_by uuid, decided_at timestamptz,
+  created_at timestamptz default now()
+);
+-- RLS: 실행자 본인 + ceo/admin만 select/update
+```
+
+브라우저 `search()`(TF-IDF, 한글 2-gram)를 `match_doc_chunks(query_embedding, doc_type, k)` RPC로 바꾸면 됩니다. 승인된 수정 사례(`ai_jobs.status='APPLIED'`)를 함께 끌어오면 조합 문체가 더 잘 유지됩니다.
+
+## 6. 도입 순서 (권장)
+
+1. **1단계 (2~3주)**: 결과보고서 수정·검토, 가정통신문/안내문 신규, 정산서 합계 검토 3종만 운영 → 검토 리포트 오탐·미탐 수집
+2. **2단계**: 오탐 많은 규칙은 [엔진·양식 설정]의 필수 항목·문체 규칙으로 조정, 자주 쓰는 양식을 템플릿으로 저장(라우터가 자동 연결)
+3. **3단계**: 서버(DB) 전환 + pgvector 검색 + 프록시 Rate Limit, 다른 기관 확장 시 `profile`만 교체
