@@ -178,7 +178,7 @@
       const pj = parent ? (WD.db.aiJobs || []).find((j) => j.id === parent) : null;
       // 이어서 수정: 칩이 켜져 있고, 새 대상(@·선택·첨부)이 없고, 후속 표현이거나 짧은 요청일 때
       const useChain = !!(pj && pj.status === 'REVIEW_NEEDED' && !ms.length && !form.target.value && !file && !/(새로|신규|새\s*문서|다른\s*문서)/.test(text) && (FOLLOW_RE.test(text) || text.length <= 30));
-      const cleanPrompt = text.replace(/@\[([^\]]+)\]/g, '"$1"');
+      const cleanPrompt = text.replace(/@\[([^\]]+)\]/g, '「$1」');
       const out = await execRun((onStep) => D.run({ prompt: cleanPrompt, targetId: form.target.value || null, targetIds: ms.map((m) => m.id), file, folderId: form.folder.value || null, deep: form.deep.checked, mask: form.mask.checked, parentJobId: useChain ? pj.id : null, onStep }), text);
       if (out) { form.prompt.value = ''; mentions = []; drawCtx(); }
     });
