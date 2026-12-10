@@ -87,6 +87,7 @@
             <button type="button" class="chip" data-qprompt="현재 열람 가능한 사내 문서와 최근 공지사항을 한눈에 정리해 줘.">사내 현황 요약</button>
             <button type="button" class="chip" data-qprompt="다음 달 방과후 교육 프로그램 운영 계획을 단계별로 기획해 줘.">프로그램 기획 (사고 모드)</button>
             <button type="button" class="chip" data-qprompt="학부모님께 보낼 동절기 수업 안내문 문구를 정중하게 작성해 줘.">안내문 초안</button>
+            <button type="button" class="chip" data-qprompt="정산서 금액 합계·날짜·필수 항목 검토해 줘">정산서 검토 (한 줄 문서 AI)</button>
           </div>
           <form class="ai-composer" id="ai-chat-form">
             <textarea id="ai-chat-input" rows="2" placeholder="질문이나 업무 지시를 입력하세요… (Shift+Enter 줄바꿈, Enter 전송)"></textarea>
@@ -222,6 +223,7 @@
             <div class="ai-row"><div><b>사진 · 영상</b><p class="tiny muted mt-xs">AI 사진 만들기 · 자막·음악이 들어간 세로 릴스 영상 만들기 · 프롬프트 보기</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-make="${idx}:photo">${WD.sns ? WD.sns.ICON_PHOTO : ''} 사진 만들기</button><button type="button" class="btn sm primary" data-chat-make="${idx}:video">${WD.sns ? WD.sns.ICON_VIDEO : ''} 영상 만들기</button><button type="button" class="btn sm ghost" data-chat-media="${idx}:photo">${WD.sns ? WD.sns.ICON_PHOTO : ''} 사진 프롬프트</button><button type="button" class="btn sm ghost" data-chat-media="${idx}:video">${WD.sns ? WD.sns.ICON_VIDEO : ''} 동영상 프롬프트</button></div></div>
           </div>` : ''}
           ${m.autoDoc ? `<div class="ai-res mt-s"><div class="ai-row"><div><b>자동 제작 문서: ${esc(m.autoDoc.title)}</b><p class="tiny muted mt-xs">${esc(m.autoDoc.summary || '')}</p></div>${writable.length ? `<button type="button" class="btn sm primary" data-chat-regdoc="${idx}">${I('save', 'xs')} 문서함에 바로 등록</button>` : ''}</div></div>` : ''}
+          ${m.docJobs?.length ? `<div class="ai-res mt-s">${m.docJobs.map((j) => { const cur = (WD.db.aiJobs || []).find((x) => x.id === j.job_id); const st = cur && WD.docai ? (WD.docai.JOB_STATUS[cur.status] || [cur.status, 'tag']) : [j.status, 'tag warn']; return `<div class="ai-row"><div><b>${esc(j.intent)} · ${esc(j.title || '')}</b><p class="tiny muted mt-xs">검토 ${j.score}점${j.high_risk ? ` · 위험 ${j.high_risk}건` : ''} · 원본은 그대로, 승인해야 반영됩니다.</p></div><div class="row gap-s wrap"><span class="${st[1]}">${esc(st[0])}</span><a class="btn sm primary" href="#/ai?tab=docai&job=${esc(j.job_id)}">${I('eye', 'xs')} 결과 보기 · 승인</a></div></div>`; }).join('')}</div>` : ''}
           ${m.role === 'model' ? `<div class="ai-msg-actions">
             <button type="button" class="btn sm ghost" data-copy-msg="${idx}">복사</button>
             ${writable.length ? `<button type="button" class="btn sm ghost" data-save-msg="${idx}">${I('doc', 'xs')} 문서함에 저장</button>` : ''}
@@ -324,6 +326,25 @@
       try {
         const isSns = /(블로그|인스타|포스팅|피드).*(작성|써|올려|업로드|만들)/.test(text);
         const isAutoDoc = !isSns && /(문서|보고서|공문|안내문|회의록|계획서|가정통신문).*(작성|만들|제작|생성)/.test(text);
+        // 한 줄 문서 AI 에이전트: @문서 지정 · 문서 작성/수정/검토 요청 · 직전 초안 후속 요청 → 도구 호출(검토 필요 초안만 생성)
+        const DOCW = /(문서|보고서|공문|안내문|회의록|계획서|가정통신문|정산서|정산표|일정표|기안|품의|출석부|시트|표)/;
+        const VERB = /(작성|만들|제작|생성|써\s*줘|고쳐|수정|바꿔|변경|맞춰|검토|점검|대조|확인해|다듬|줄여|늘려|추가해|빼\s*줘)/;
+        const lastDocMsg = [...messages].reverse().find((m) => m.role === 'model');
+        const recentJobIds = messages.filter((m) => m.docJobs).flatMap((m) => m.docJobs.map((j) => j.job_id)).slice(-5);
+        const isFollowDoc = !!(lastDocMsg?.docJobs?.length && /(그거|그\s*문서|방금|아까|더|좀|다시|짧게|길게|표로|말투|고쳐|바꿔|추가|빼)/.test(text));
+        const isDocAi = !isSns && !!WD.docai?.agent && (/@\S/.test(text) || (DOCW.test(text) && VERB.test(text)) || isFollowDoc);
+        if (isDocAi) {
+          try {
+            loader.innerHTML = `<div class="ai-loading">${I('refresh', 'spin')} <span>한 줄 문서 AI가 문서를 찾고 초안을 만드는 중…</span></div>`;
+            const ag = await WD.docai.agent({ messages: messages.map((m) => ({ role: m.role, text: m.text })), recentJobIds, folderId: writable[0]?.id || null, onStep: (s) => { loader.innerHTML = `<div class="ai-loading">${I('refresh', 'spin')} <span>${esc(s)}</span></div>`; } });
+            messages.push({ role: 'model', text: ag.text, docJobs: ag.jobs.filter(Boolean), model: ag.engine });
+            saveChat(); renderChat();
+            return;
+          } catch (err) {
+            if (!isAutoDoc) throw err;
+            console.warn('[docai] 에이전트 실패 → 기존 자동 제작', err);
+          }
+        }
         if (isSns) {
           const ch = /인스타/.test(text) && !/블로그/.test(text) ? 'instagram' : (/블로그/.test(text) && !/인스타/.test(text) ? 'blog' : 'all');
           loader.innerHTML = `<div class="ai-loading">${I('refresh', 'spin')} <span>인스타·블로그·사진/영상 프롬프트를 동시에 만드는 중…</span></div>`;
