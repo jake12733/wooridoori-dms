@@ -24,7 +24,8 @@
   // 대략 비용 (USD / 1M tokens) — 화면 참고용
   const PRICE = { light: [0.1, 0.5], main: [2, 10], heavy: [4, 20] };
   const INTENT_LABEL = { EDIT: '수정', CREATE: '신규 작성', REVIEW: '검토' };
-  const JOB_STATUS = { REVIEW_NEEDED: ['검토 필요', 'tag warn'], APPLIED: ['승인·적용 완료', 'tag ok'], REJECTED: ['반려', 'tag danger'], REVIEWED: ['검토 완료', 'tag ok'] };
+  const JOB_STATUS = { REVIEW_NEEDED: ['검토 필요', 'tag warn'], APPLIED: ['승인·적용 완료', 'tag ok'], REJECTED: ['반려', 'tag danger'], REVIEWED: ['검토 완료', 'tag ok'], SUPERSEDED: ['이어서 수정됨', 'tag'], REVERTED: ['되돌림', 'tag'] };
+  const DEFAULT_LIMITS = { staff: 40, manager: 60, top: 0 }; // 하루 실행 횟수 (0 = 무제한)
 
   const esc = (s) => (WD.esc ? WD.esc(s) : String(s ?? ''));
   const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -56,6 +57,7 @@
       '기안서': ['제목', '목적', '내용', '소요 예산', '붙임'],
     },
     engine: { proxyUrl: '', models: { ...DEFAULT_MODELS }, upstage: true },
+    limits: { ...DEFAULT_LIMITS },
     updatedAt: null,
   };
   // 문서 유형 판별 키워드
@@ -83,7 +85,7 @@
   function profile() {
     const p = WD.db?.docaiProfile;
     if (!p) return clone(DEFAULT_PROFILE);
-    return { ...clone(DEFAULT_PROFILE), ...clone(p), engine: { ...DEFAULT_PROFILE.engine, ...(p.engine || {}), models: { ...DEFAULT_MODELS, ...(p.engine?.models || {}) } } };
+    return { ...clone(DEFAULT_PROFILE), ...clone(p), limits: { ...DEFAULT_LIMITS, ...(p.limits || {}) }, engine: { ...DEFAULT_PROFILE.engine, ...(p.engine || {}), models: { ...DEFAULT_MODELS, ...(p.engine?.models || {}) } } };
   }
   function saveProfile(patch) {
     WD.blockPreview();
@@ -114,7 +116,18 @@ ${types}
 - 너는 ${p.orgName}의 행정 문서 전담 AI다. 한국어 공문서 표준에 맞게 정확하게 쓴다.
 - 기존 양식(표 구조, 제목 체계, 항목 순서)은 요청이 없는 한 바꾸지 않는다.
 - 요청받지 않은 수치·날짜·이름은 바꾸지 않는다. 주어지지 않은 사실은 지어내지 말고 [확인 필요]로 표시한다.
-- HTML을 출력할 때는 <h1>~<h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <table>, <thead>, <tbody>, <tr>, <th>, <td>, <br>만 쓴다. 스크립트·스타일·마크다운 코드블록은 쓰지 않는다.`;
+- HTML을 출력할 때는 <h1>~<h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <table>, <thead>, <tbody>, <tr>, <th>, <td>, <br>만 쓴다. 스크립트·스타일·마크다운 코드블록은 쓰지 않는다.
+- [시스템 실제 데이터]가 주어지면 인원·금액·날짜는 반드시 그 값을 쓴다. [근거 규정]이 주어지면 관련 판단에 "근거: 문서명 > 조항"을 붙인다.${lessonBlock()}`;
+  }
+  /** ⑤ 교정 학습: 반려 사유·후속 수정에서 모은 '반복 금지' 사례 (대표가 설정에서 켜고 끔) */
+  function lessonBlock() {
+    const ls = (WD.db?.docaiLessons || []).filter((l) => l.active).slice(0, 20);
+    if (!ls.length) return '';
+    return `\n\n## 우리 조합 교정 노트 (과거에 지적받은 점, 반복 금지)\n${ls.map((l) => `- ${l.docType ? `[${l.docType}] ` : ''}${l.text}`).join('\n')}`;
+  }
+  function addLesson({ text, docType = null, prompt = '', source = '반려', active = true }) {
+    text = String(text || '').trim(); if (text.length < 3) return;
+    WD.tx((db) => { db.docaiLessons = db.docaiLessons || []; if (db.docaiLessons.some((l) => l.text === text)) return; db.docaiLessons.unshift({ id: WD.uid('les'), text: text.slice(0, 200), docType, prompt: prompt.slice(0, 120), source, active, at: WD.now(), by: WD.auth.currentRaw()?.id || null }); if (db.docaiLessons.length > 200) db.docaiLessons.length = 200; });
   }
 
   /* =====================================================================
@@ -164,6 +177,21 @@ ${types}
    * @param {object} o tier('light'|'main'|'heavy'), cached(규정 블록, 캐시), system, prompt, json, maxTokens, images[{media_type,data}]
    * @returns {Promise<{text, data, model, engine, tier, ms, usage}>}
    */
+  /** Claude Messages API 원형 호출 (에이전트 도구 호출용) */
+  async function claudeFetch(body, timeoutMs = 120000) {
+    const e = getEngine();
+    if (e.mode === 'fallback') throw new Error('Claude 미연결');
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const res = e.mode === 'proxy'
+        ? await fetch(`${e.proxyUrl}/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal })
+        : await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'x-api-key': e.apiKey, 'anthropic-version': e.version, 'anthropic-dangerous-direct-browser-access': 'true' }, body: JSON.stringify(body) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { const er = new Error(apiErr(res.status, data?.error?.message)); er.status = res.status; throw er; }
+      return data;
+    } finally { clearTimeout(timer); }
+  }
+
   async function llm({ tier = 'main', cached = profileBlock(), system = '', prompt = '', json = false, maxTokens = 4096, images = [], timeoutMs = 120000 }) {
     const e = getEngine();
     const t0 = performance.now();
@@ -336,10 +364,12 @@ ${types}
     const idx = searchIndex(); const q = new Map();
     grams(query).forEach((g) => q.set(g, (q.get(g) || 0) + 1));
     let qn = 0; q.forEach((v, g) => { const w = v * Math.log(1 + idx.N / (idx.df.get(g) || 1)); q.set(g, w); qn += w * w; }); qn = Math.sqrt(qn) || 1;
-    const now = Date.now();
+    const now = Date.now(); const qg = [...q.keys()];
+    // 제목 일치 가중치: 긴 본문 문서가 코사인 정규화로 밀리는 것 보정 (질의 2-gram 중 제목에 있는 비율 × 0.3)
+    const titleHit = (d) => { if (!qg.length) return 0; const tg = new Set(grams(d.title)); return qg.filter((g) => tg.has(g)).length / qg.length; };
     return idx.items
       .filter((it) => !exclude.includes(it.d.id) && (!kinds || kinds.includes(it.d.kind)))
-      .map((it) => { let dot = 0; q.forEach((w, g) => { const v = it.tf.get(g); if (v) dot += w * v; }); const ageDays = (now - new Date(it.d.updatedAt).getTime()) / 864e5; const score = dot / (qn * it.norm) + (it.d.status === 'APPROVED' ? 0.03 : 0) + Math.max(0, 0.03 - ageDays * 0.0005); return { doc: it.d, score: Math.round(score * 1000) / 1000 }; })
+      .map((it) => { let dot = 0; q.forEach((w, g) => { const v = it.tf.get(g); if (v) dot += w * v; }); const ageDays = (now - new Date(it.d.updatedAt).getTime()) / 864e5; const score = dot / (qn * it.norm) + titleHit(it.d) * 0.3 + (it.d.status === 'APPROVED' ? 0.03 : 0) + Math.max(0, 0.03 - ageDays * 0.0005); return { doc: it.d, score: Math.round(score * 1000) / 1000 }; })
       .filter((r) => r.score > 0.02)
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
@@ -348,8 +378,10 @@ ${types}
     for (const [k, re] of DOCTYPE_HINTS) if (re.test(text) && p.docTypes[k]) return k;
     return Object.keys(p.docTypes).find((k) => text.includes(k.split('·')[0])) || null;
   }
-  async function route({ prompt, targetId = null, file = null, deep = false }) {
+  async function route({ prompt, targetId = null, targetIds = [], file = null, deep = false, forceIntent = null }) {
     const p = profile();
+    targetIds = [...new Set([targetId, ...(targetIds || [])].filter(Boolean))];
+    targetId = targetIds[0] || null;
     const hit = Object.fromEntries(Object.entries(INTENT_RE).map(([k, re]) => [k, re.test(prompt)]));
     let intent = null; let via = 'rule'; let confidence = 0.9;
     if (hit.REVIEW && !hit.EDIT && !hit.CREATE) intent = 'REVIEW';
@@ -370,12 +402,14 @@ ${types}
       if (['EDIT', 'CREATE', 'REVIEW'].includes(r.data?.intent)) { intent = r.data.intent; via = 'ai'; confidence = 0.8; }
       if (!docType && p.docTypes[r.data?.docType]) docType = r.data.docType;
     }
+    if (forceIntent) { intent = forceIntent; via = 'tool'; confidence = 1; }
     if (!intent) intent = targetId || file ? 'REVIEW' : 'CREATE';
 
     // 대상 연결
     let targets = []; let refs = []; let template = null;
     const visible = WD.api.documents.visible();
-    if (targetId) { const d = visible.find((x) => x.id === targetId); if (d) targets.push({ doc: d, score: 1, via: '직접 지정' }); }
+    targetIds.forEach((id) => { const d = visible.find((x) => x.id === id); if (d) targets.push({ doc: d, score: 1, via: '직접 지정(@)' }); });
+    if (intent !== 'REVIEW' && targets.length > 1) { refs = targets.slice(1).map((t) => ({ ...t, via: '참고 문서(@)' })); targets = targets.slice(0, 1); }
     const quoted = (prompt.match(/["'“”‘’「『]([^"'“”‘’」』]{2,60})["'“”‘’」』]/) || [])[1];
     if (!targets.length && !file && intent !== 'CREATE') {
       if (quoted) { const d = visible.find((x) => x.title.includes(quoted.trim())); if (d) targets.push({ doc: d, score: 1, via: '제목 일치' }); }
@@ -385,8 +419,10 @@ ${types}
         targets = take.map((f) => ({ ...f, via: `자동 검색 (유사도 ${f.score})` }));
       }
     }
+    if (intent === 'CREATE' && targets.length && !targetIds.length) targets = [];
+    if (intent === 'CREATE' && targets.length) { refs = [...targets.map((t) => ({ ...t, via: '참고 문서(@)' })), ...refs]; targets = []; }
     if (intent === 'CREATE') {
-      refs = search(`${docType || ''} ${prompt}`, { limit: 3, kinds: ['doc'] }).map((r) => ({ ...r, via: '유사 사례' }));
+      refs = refs.length ? refs : search(`${docType || ''} ${prompt}`, { limit: 3, kinds: ['doc'] }).map((r) => ({ ...r, via: '유사 사례' }));
       const tpls = (WD.db.templates || []).filter((t) => t.kind === 'doc');
       template = tpls.find((t) => docType && t.title.includes(docType.split('·')[0])) || tpls.find((t) => grams(prompt).some((g) => t.title.includes(g))) || null;
     }
@@ -479,19 +515,56 @@ ${types}
   function between(text, tag) { const m = new RegExp(`<<<${tag}\\s*([\\s\\S]*?)\\s*${tag}>>>`).exec(text); return m ? m[1].trim() : ''; }
   function lines(s) { return String(s || '').split(/\n+/).map((x) => x.replace(/^[-*•\d.)\s]+/, '').trim()).filter(Boolean); }
 
-  async function editHtml({ prompt, src, docType, tier, mask, title }) {
+  /** 긴 문서는 제목(h1~h3) 단위 섹션으로 나눠 섹션만 교체 (토큰 절감 + 요청 밖 변경 방지) */
+  function splitSections(html) {
+    const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
+    const secs = []; let cur = { html: '', head: '(머리말)' };
+    [...doc.body.firstElementChild.childNodes].forEach((n) => {
+      if (n.nodeType === 1 && /^H[1-3]$/.test(n.tagName)) { if (cur.html.trim()) secs.push(cur); cur = { html: '', head: (n.textContent || '').trim().slice(0, 60) }; }
+      cur.html += n.nodeType === 1 ? n.outerHTML : (n.textContent || '').trim() ? `<p>${esc(n.textContent)}</p>` : '';
+    });
+    if (cur.html.trim()) secs.push(cur);
+    return secs.map((s, i) => ({ ...s, id: `S${i + 1}` }));
+  }
+  async function editHtmlSections({ prompt, src, docType, tier, mask, title, data, regs }) {
+    const secs = splitSections(src.html);
+    const list = secs.map((s) => `[${s.id}] ${s.head}\n${mask ? maskPII(s.html) : s.html}`).join('\n\n');
+    const r = await llm({
+      tier, json: true, maxTokens: 12000,
+      system: `작업: 긴 문서의 섹션 단위 수정(EDIT). 문서 유형: ${docType || '일반'}. 요청과 관련된 섹션만 바꾼다. 표의 합계가 연동되면 그 표가 있는 섹션도 함께 바꾼다. 바꾸지 않는 섹션은 출력하지 않는다.`,
+      prompt: `[수정 요청]\n${prompt}\n\n[문서 제목] ${title || ''}\n${data || ''}${regs || ''}\n[섹션 목록]\n${list}\n\nJSON 형식: {"ops":[{"section":"S2","action":"replace|insert_after|delete","html":"새 섹션 HTML(제목 태그 포함)"}],"changes":["바꾼 내용"],"checks":["사람이 확인할 점"]}`,
+    });
+    const ops = Array.isArray(r.data?.ops) ? r.data.ops : [];
+    const out = secs.map((s) => ({ ...s, after: [] }));
+    const touched = [];
+    ops.forEach((op) => {
+      const s = out.find((x) => x.id === String(op.section || '').trim()); if (!s) return;
+      const h = sanitizeHtml(stripFences(op.html || ''));
+      if (op.action === 'delete') { s.html = ''; touched.push(`${s.id} 삭제`); }
+      else if (op.action === 'insert_after') { if (h) { s.after.push(h); touched.push(`${s.id} 뒤 추가`); } }
+      else if (h) { s.html = h; touched.push(`${s.id} 교체`); }
+    });
+    if (!touched.length) throw new Error('바꿀 섹션을 찾지 못했습니다. 어느 부분을 어떻게 고칠지 조금 더 구체적으로 적어 주세요.');
+    const html = out.map((s) => s.html + s.after.join('')).join('');
+    return { kind: 'doc', html, mode: 'section', sections: secs.length, touched, changes: (r.data.changes || []).map(String), checks: (r.data.checks || []).map(String), call: pick(r) };
+  }
+  async function editHtml({ prompt, src, docType, tier, mask, title, data = '', regs = '' }) {
+    if (src.html && splitSections(src.html).length >= 4 && htmlToText(src.html).length > 1800) {
+      try { return await editHtmlSections({ prompt, src, docType, tier, mask, title, data, regs }); }
+      catch (err) { console.warn('[docai] 섹션 수정 실패 → 전체 수정', err); }
+    }
     const body = mask ? maskPII(src.html || src.markdown) : (src.html || src.markdown);
     const r = await llm({
       tier, maxTokens: 16000,
       system: `작업: 기존 문서 수정(EDIT). 문서 유형: ${docType || '일반'}. 요청된 부분만 고치고 나머지 문장·표·수치는 그대로 둔다. 표의 합계·소계가 바뀌는 수치와 연동되면 함께 맞춘다.`,
-      prompt: `[수정 요청]\n${prompt}\n\n[문서 제목] ${title || ''}\n\n[원문 ${src.html ? 'HTML' : '텍스트'}]\n${body}\n\n아래 형식 그대로 출력하라.\n<<<HTML\n(수정 완료된 전체 문서 HTML)\nHTML>>>\n<<<CHANGES\n- 바꾼 내용 한 줄씩\nCHANGES>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳 등), 없으면 비움\nCHECK>>>`,
+      prompt: `[수정 요청]\n${prompt}\n\n[문서 제목] ${title || ''}\n${data || ''}${regs || ''}\n[원문 ${src.html ? 'HTML' : '텍스트'}]\n${body}\n\n아래 형식 그대로 출력하라.\n<<<HTML\n(수정 완료된 전체 문서 HTML)\nHTML>>>\n<<<CHANGES\n- 바꾼 내용 한 줄씩\nCHANGES>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳 등), 없으면 비움\nCHECK>>>`,
     });
     const html = sanitizeHtml(stripFences(between(r.text, 'HTML') || r.text));
     if (!html) throw new Error('AI가 수정본을 만들지 못했습니다. 요청을 조금 더 구체적으로 적어 주세요.');
-    return { kind: 'doc', html, changes: lines(between(r.text, 'CHANGES')), checks: lines(between(r.text, 'CHECK')), call: pick(r) };
+    return { kind: 'doc', html, mode: 'full', changes: lines(between(r.text, 'CHANGES')), checks: lines(between(r.text, 'CHECK')), call: pick(r) };
   }
-  async function editSheet({ prompt, src, docType, tier, mask }) {
-    const md = mask ? maskPII(src.markdown) : src.markdown;
+  async function editSheet({ prompt, src, docType, tier, mask, data = '' }) {
+    const md = (mask ? maskPII(src.markdown) : src.markdown) + (data || '');
     const r = await llm({
       tier, json: true, maxTokens: 6000,
       system: `작업: 엑셀형 표 수정(EDIT). 문서 유형: ${docType || '표'}. 셀 주소(A1 형식)로 바꿀 셀만 지정한다. 합계 셀이 수식(=SUM 등)이면 수식을 유지하고, 숫자로 적힌 합계는 새 값으로 다시 계산해 넣는다.`,
@@ -512,8 +585,33 @@ ${types}
     if (!applied.length) throw new Error('바꿀 셀을 찾지 못했습니다. 어느 칸을 어떻게 바꿀지 조금 더 구체적으로 적어 주세요.');
     return { kind: 'sheet', sheet, cellChanges: applied, changes: (r.data.changes || []).map(String), checks: (r.data.checks || []).map(String), call: pick(r) };
   }
-  async function createDoc({ prompt, docType, tier, refs, template, src, mask }) {
+  /** 슬롯 채우기 생성: AI는 필수 항목별 내용만 채우고, 머리글·항목 순서·번호는 코드가 고정 배치 */
+  async function createDocSlots({ prompt, docType, tier, refs, src, mask, data = '', regs = '' }) {
+    const p = profile(); const req = p.docTypes[docType];
+    const refTxt = refs.slice(0, 3).map((r, i) => `--- 참고 사례 ${i + 1}: ${r.doc.title}\n${docPlain(r.doc, 1200)}`).join('\n');
+    const srcTxt = src ? `--- 첨부 원자료 (${src.via})\n${(mask ? maskPII(src.markdown) : src.markdown).slice(0, 30000)}` : '';
+    const r = await llm({
+      tier, json: true, maxTokens: 10000, images: src?.images || [],
+      system: `작업: 신규 문서 작성(CREATE, 슬롯 채우기). 문서 유형: ${docType}. 아래 필수 항목 각각의 내용만 HTML 조각으로 쓴다(항목 제목 태그는 넣지 않음). 표가 어울리는 항목(예산·일정·인원)은 <table>로 쓴다. 모르는 값은 [확인 필요].`,
+      prompt: `[작성 요청]\n${prompt}\n\n[오늘 날짜] ${WD.ymd()}\n[필수 항목 순서] ${req.join(' / ')}\n${data}${regs}${refTxt}\n${srcTxt}\n\nJSON 형식: {"title":"문서 제목","summary":"2문장 요약","tags":["태그"],"recipient":"수신(있으면)","fields":{${req.map((f) => `"${f}":"HTML 조각"`).join(',')}},"extra":[{"heading":"추가 항목(필요할 때만)","html":"..."}],"checks":["사람이 확인할 점"]}`,
+    });
+    const d = r.data || {}; const f = d.fields || {};
+    const title = String(d.title || `${docType} ${WD.ymd()}`).slice(0, 120);
+    const part = (h) => sanitizeHtml(stripFences(String(h || ''))) || '<p>[확인 필요]</p>';
+    const html = [
+      `<h1>${esc(title)}</h1>`,
+      `<p><strong>${esc(p.orgName)}</strong> · ${WD.ymd().replace(/-/g, '. ')}.${d.recipient ? ` · 수신: ${esc(d.recipient)}` : ''}</p>`,
+      ...req.filter((k) => !(k === '제목')).map((k, i) => `<h2>${i + 1}. ${esc(k)}</h2>${part(f[k])}`),
+      ...(Array.isArray(d.extra) ? d.extra.filter((x) => x && x.heading && x.html).slice(0, 4).map((x, i) => `<h2>${req.filter((k) => k !== '제목').length + i + 1}. ${esc(x.heading)}</h2>${part(x.html)}`) : []),
+    ].join('');
+    return { kind: 'doc', html, mode: 'slots', title, summary: String(d.summary || ''), tags: (Array.isArray(d.tags) ? d.tags : []).map((t) => String(t).replace(/^#/, '').trim()).filter(Boolean).slice(0, 6), changes: [], checks: (d.checks || []).map(String), call: pick(r) };
+  }
+  async function createDoc({ prompt, docType, tier, refs, template, src, mask, data = '', regs = '' }) {
     const p = profile();
+    if (!template && docType && p.docTypes[docType]) {
+      try { return await createDocSlots({ prompt, docType, tier, refs, src, mask, data, regs }); }
+      catch (err) { console.warn('[docai] 슬롯 생성 실패 → 자유 생성', err); }
+    }
     const req = docType && p.docTypes[docType] ? p.docTypes[docType] : [];
     const refTxt = refs.slice(0, 3).map((r, i) => `--- 참고 사례 ${i + 1}: ${r.doc.title}\n${docPlain(r.doc, 1200)}`).join('\n');
     const tplTxt = template ? `--- 조합 표준 양식: ${template.title}\n${htmlToMarkdown(template.content).slice(0, 3000)}` : '';
@@ -521,11 +619,11 @@ ${types}
     const r = await llm({
       tier, maxTokens: 12000, images: src?.images || [],
       system: `작업: 신규 문서 작성(CREATE). 문서 유형: ${docType || '요청에 맞게 판단'}. ${req.length ? `필수 항목(${req.join(', ')})을 모두 소제목 또는 표 항목으로 포함한다.` : ''} 표준 양식이 주어지면 그 구조를 그대로 따른다. 참고 사례는 문체·구성만 참고하고 수치는 복사하지 않는다.`,
-      prompt: `[작성 요청]\n${prompt}\n\n[오늘 날짜] ${WD.ymd()}\n${tplTxt}\n${refTxt}\n${srcTxt}\n\n아래 형식 그대로 출력하라.\n<<<TITLE\n문서 제목\nTITLE>>>\n<<<SUMMARY\n2문장 요약\nSUMMARY>>>\n<<<TAGS\n태그1, 태그2, 태그3\nTAGS>>>\n<<<HTML\n(완성된 문서 HTML. 표가 필요하면 <table>)\nHTML>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳)\nCHECK>>>`,
+      prompt: `[작성 요청]\n${prompt}\n\n[오늘 날짜] ${WD.ymd()}\n${data}${regs}${tplTxt}\n${refTxt}\n${srcTxt}\n\n아래 형식 그대로 출력하라.\n<<<TITLE\n문서 제목\nTITLE>>>\n<<<SUMMARY\n2문장 요약\nSUMMARY>>>\n<<<TAGS\n태그1, 태그2, 태그3\nTAGS>>>\n<<<HTML\n(완성된 문서 HTML. 표가 필요하면 <table>)\nHTML>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳)\nCHECK>>>`,
     });
     const html = sanitizeHtml(stripFences(between(r.text, 'HTML') || r.text));
     return {
-      kind: 'doc', html,
+      kind: 'doc', html, mode: template ? 'template' : 'free',
       title: (between(r.text, 'TITLE') || `${docType || '새 문서'} ${WD.ymd()}`).split('\n')[0].slice(0, 120),
       summary: between(r.text, 'SUMMARY'), tags: between(r.text, 'TAGS').split(/[,#\n]+/).map((t) => t.trim()).filter(Boolean).slice(0, 6),
       changes: [], checks: lines(between(r.text, 'CHECK')), call: pick(r),
@@ -557,18 +655,26 @@ ${types}
     const B = String(afterText || '').split('\n').map((s) => s.trim()).filter(Boolean);
     const ops = lcsPairs(A, B) || [...A.map((x) => ['-', x]), ...B.map((x) => ['+', x])];
     const rows = []; let added = 0, removed = 0, changed = 0; const numChanges = [];
+    const sim = (a, b) => { const ga = new Set(grams(a)), gb = grams(b); if (!ga.size || !gb.length) return 0; let n = 0; gb.forEach((g) => { if (ga.has(g)) n++; }); return (2 * n) / (ga.size + gb.length); };
+    const pushChg = (x, y) => {
+      changed++; rows.push({ t: 'chg', html: wordDiffHtml(x, y) });
+      const na = (x.match(/\d[\d,.]*/g) || []), nb = (y.match(/\d[\d,.]*/g) || []);
+      const pairs = lcsPairs(na, nb) || []; let pend = [];
+      pairs.forEach(([po, pv]) => { if (po === '-') pend.push(pv); else if (po === '+' && pend.length) numChanges.push(`${pend.shift()} → ${pv}`); else if (po === '+') numChanges.push(`(추가) ${pv}`); });
+      pend.forEach((v) => numChanges.push(`${v} → (삭제)`));
+    };
     for (let k = 0; k < ops.length; k++) {
       const [o, x] = ops[k];
       if (o === '=') { rows.push({ t: 'same', html: esc(x) }); continue; }
-      if (o === '-' && ops[k + 1]?.[0] === '+') {
-        const y = ops[k + 1][1]; changed++; rows.push({ t: 'chg', html: wordDiffHtml(x, y) });
-        const na = (x.match(/\d[\d,.]*/g) || []), nb = (y.match(/\d[\d,.]*/g) || []);
-        const pairs = lcsPairs(na, nb) || []; let pend = [];
-        pairs.forEach(([po, pv]) => { if (po === '-') pend.push(pv); else if (po === '+' && pend.length) numChanges.push(`${pend.shift()} → ${pv}`); else if (po === '+') numChanges.push(`(추가) ${pv}`); });
-        pend.forEach((v) => numChanges.push(`${v} → (삭제)`));
-        k++; continue;
-      }
-      if (o === '-') { removed++; rows.push({ t: 'del', html: `<del>${esc(x)}</del>` }); } else { added++; rows.push({ t: 'add', html: `<ins>${esc(x)}</ins>` }); }
+      // 연속된 삭제(-)·추가(+) 묶음을 모아 서로 가장 비슷한 문단끼리 '수정'으로 짝짓기 (유사도 0.35 이상)
+      const dels = []; const adds = [];
+      while (k < ops.length && ops[k][0] !== '=') { (ops[k][0] === '-' ? dels : adds).push(ops[k][1]); k++; }
+      k--;
+      const used = new Set(); const matchOf = new Map();
+      adds.forEach((y, ai) => { let best = -1, bs = 0.35; dels.forEach((x2, di) => { if (used.has(di)) return; const s = sim(x2, y); if (s > bs) { bs = s; best = di; } }); if (best >= 0) { used.add(best); matchOf.set(best, ai); } });
+      const addUsed = new Set(matchOf.values());
+      dels.forEach((x2, di) => { if (matchOf.has(di)) pushChg(x2, adds[matchOf.get(di)]); else { removed++; rows.push({ t: 'del', html: `<del>${esc(x2)}</del>` }); } });
+      adds.forEach((y, ai) => { if (!addUsed.has(ai)) { added++; rows.push({ t: 'add', html: `<ins>${esc(y)}</ins>` }); } });
     }
     return { rows, added, removed, changed, numChanges, total: added + removed + changed };
   }
@@ -615,7 +721,7 @@ ${types}
     return out;
   }
   const WD_KO = ['일', '월', '화', '수', '목', '금', '토'];
-  function checkDates(text, baseYear) {
+  function checkDates(text, baseYear, dates = []) {
     const out = []; const styles = new Set(); const seen = new Set();
     const re = /(?:(\d{4})\s*(?:년|[.\-/])\s*)?(\d{1,2})\s*(?:월|[.\-/])\s*(\d{1,2})\s*일?\.?\s*(?:\(\s*([일월화수목금토])(?:요일)?\s*\))?/g;
     let m;
@@ -629,6 +735,7 @@ ${types}
       const key = `${Y}-${M}-${D}-${wd || ''}`; if (seen.has(key)) continue; seen.add(key);
       const dt = new Date(Y, M - 1, D);
       if (M < 1 || M > 12 || dt.getMonth() !== M - 1 || dt.getDate() !== D) { out.push({ sev: 'high', cat: '날짜 오류', msg: `존재하지 않는 날짜: "${all.trim()}"`, fix: '날짜를 다시 확인' }); continue; }
+      dates.push({ Y, M, D, raw: all.trim(), dow: dt.getDay() });
       if (wd && WD_KO[dt.getDay()] !== wd) out.push({ sev: 'high', cat: '요일 불일치', msg: `"${all.trim()}" — ${Y}년 ${M}월 ${D}일은 ${WD_KO[dt.getDay()]}요일입니다${y ? '' : ` (연도 미기재 → ${Y}년 기준)`}`, fix: `(${WD_KO[dt.getDay()]})로 수정` });
     }
     // 기간 역전 (A ~ B)
@@ -642,7 +749,17 @@ ${types}
   function runChecks({ text, tables = [], docType = null, before = null, p = profile(), baseYear = new Date().getFullYear(), label = '문서' }) {
     const issues = [];
     issues.push(...checkTables(tables, label));
-    issues.push(...checkDates(text, baseYear));
+    const dates = [];
+    issues.push(...checkDates(text, baseYear, dates));
+    // 공휴일·주말 일정 (일정표·안내문은 주의, 그 외 참고)
+    if (WD.docai?.holidayName) {
+      const strict = ['일정표', '공문·안내문', '가정통신문'].includes(docType);
+      dates.forEach((d) => {
+        const h = WD.docai.holidayName(d.Y, d.M, d.D);
+        if (h) issues.push({ sev: strict ? 'mid' : 'low', cat: '공휴일 일정', msg: `"${d.raw}"은(는) 공휴일(${h})입니다.`, fix: '운영 여부·날짜 확인' });
+        else if (strict && (d.dow === 0 || d.dow === 6)) issues.push({ sev: 'low', cat: '주말 일정', msg: `"${d.raw}"은(는) ${d.dow === 0 ? '일' : '토'}요일입니다.`, fix: '주말 운영이 맞는지 확인' });
+      });
+    }
     // 필수 항목
     const flat = text.replace(/\s+/g, '');
     (p.docTypes[docType] || []).forEach((f) => {
@@ -670,13 +787,13 @@ ${types}
     // 중복 제거
     const key = new Set(); return issues.filter((i) => { const k = i.cat + i.msg; if (key.has(k)) return false; key.add(k); return true; });
   }
-  async function aiReview({ prompt, intent, docType, contents, codeIssues, tier, mask }) {
+  async function aiReview({ prompt, intent, docType, contents, codeIssues, tier, mask, regs = '', data = '' }) {
     const p = profile();
     const body = contents.map((c) => `=== ${c.label} ===\n${(mask ? maskPII(c.text) : c.text).slice(0, 60000)}`).join('\n\n');
     const r = await llm({
       tier, json: true, maxTokens: 4000, images: contents.flatMap((c) => c.images || []),
       system: `작업: 행정 문서 검토(REVIEW). 문서 유형: ${docType || '일반'}. ${contents.length > 1 ? '여러 문서 사이의 금액·인원·날짜·사업명 불일치를 교차검증하는 것이 핵심이다.' : ''} 코드 검증에서 이미 찾은 항목은 반복하지 말고, 문맥상 오류·누락·규정 위반 소지·모호한 표현·사실관계 불일치를 찾는다. 확실하지 않으면 severity를 low로 둔다.`,
-      prompt: `[사용자 요청] ${prompt}\n[작업 종류] ${INTENT_LABEL[intent]}\n[필수 항목] ${(p.docTypes[docType] || []).join(', ') || '-'}\n[코드 검증 결과(중복 금지)]\n${codeIssues.map((i) => `- ${i.cat}: ${i.msg}`).join('\n') || '- 없음'}\n\n[검토 대상]\n${body}\n\nJSON 형식: {"score":0~100,"summary":"총평 2문장","issues":[{"severity":"high|mid|low","category":"분류","location":"위치(문단·표·셀)","message":"문제","suggestion":"고칠 방법"}]}`,
+      prompt: `${regs}${data}[사용자 요청] ${prompt}\n[작업 종류] ${INTENT_LABEL[intent]}\n[필수 항목] ${(p.docTypes[docType] || []).join(', ') || '-'}\n[코드 검증 결과(중복 금지)]\n${codeIssues.map((i) => `- ${i.cat}: ${i.msg}`).join('\n') || '- 없음'}\n\n[검토 대상]\n${body}\n\nJSON 형식: {"score":0~100,"summary":"총평 2문장","issues":[{"severity":"high|mid|low","category":"분류","location":"위치(문단·표·셀)","message":"문제","suggestion":"고칠 방법"}]}`,
     });
     const d = r.data || {};
     const issues = (Array.isArray(d.issues) ? d.issues : []).slice(0, 30).map((i) => ({ sev: ['high', 'mid', 'low'].includes(i.severity) ? i.severity : 'low', cat: String(i.category || 'AI 검토'), msg: `${i.location ? `[${i.location}] ` : ''}${i.message || ''}`, fix: String(i.suggestion || ''), ai: true }));
@@ -687,7 +804,7 @@ ${types}
   /* =====================================================================
    * ⑤ 작업(Job) · 버전 · 승인 · 감사로그 — 원본은 절대 덮어쓰지 않음
    * ===================================================================== */
-  Object.assign(WD.AUDIT_LABEL || {}, { AI_RUN: 'AI 한 줄 작업', AI_APPLY: 'AI 결과 승인·적용', AI_REJECT: 'AI 결과 반려', AI_PROFILE: 'AI 규정·엔진 설정' });
+  Object.assign(WD.AUDIT_LABEL || {}, { AI_RUN: 'AI 한 줄 작업', AI_APPLY: 'AI 결과 승인·적용', AI_REJECT: 'AI 결과 반려', AI_PROFILE: 'AI 규정·엔진 설정', AI_REVERT: 'AI 수정 되돌리기', AI_AGENT: 'AI 채팅 문서 도구' });
   function jobs({ mineOnly = false } = {}) {
     const u = WD.auth.currentRaw(); if (!u || !WD.db) return [];
     return (WD.db.aiJobs || []).filter((j) => (WD.isTop(u) && !mineOnly) || j.actorId === u.id);
@@ -717,29 +834,58 @@ ${types}
       const d = WD.doc(job.targetDocId); if (!d) throw new Error('대상 문서가 삭제되었습니다.');
       if (d.version !== job.baseVersion && !force) { const e = new Error(`AI가 읽은 뒤 원본이 v${job.baseVersion} → v${d.version}로 바뀌었습니다. 그래도 적용할까요? (중간 변경 내용이 덮일 수 있음)`); e.code = 'STALE'; throw e; }
       const content = pl.result.kind === 'sheet' ? pl.result.sheet : pl.result.html;
+      const prevVer = d.version;
       WD.wf.saveVersion(d.id, content, `한 줄 AI 수정 · ${job.prompt.slice(0, 40)} (검토 후 적용)`);
       const nd = WD.doc(d.id);
       WD.wf.updateDocMeta(d.id, { aiMeta: { ...(nd.aiMeta || {}), docai: { jobId: job.id, state: 'APPLIED', version: nd.version, at: WD.now() } } });
-      note = `v${job.baseVersion} → v${nd.version}`;
+      note = `v${prevVer} → v${nd.version}`;
+      job.resultVersion = nd.version;
+      if (pl.evidence?.length) note += ' · ' + await saveEvidence(pl.evidence, d, u);
     } else if (job.intent === 'EDIT' || job.intent === 'CREATE') {
       const f = folderId || job.folderId;
       if (!f || WD.sec.folderAccess(WD.folder(f), u) !== 'edit') throw new Error('저장할 폴더에 쓰기 권한이 없습니다. 저장 위치를 다시 고르세요.');
       const isEditOfFile = job.intent === 'EDIT';
       const d = WD.wf.createDoc({
-        title: isEditOfFile ? `${job.targetTitle} (수정본)` : pl.result.title, kind: 'doc', folderId: f, content: pl.result.html,
+        title: isEditOfFile ? `${job.targetTitle} (수정본)` : pl.result.title, kind: pl.result.kind === 'sheet' ? 'sheet' : 'doc', folderId: f, content: pl.result.kind === 'sheet' ? pl.result.sheet : pl.result.html,
         docDate: WD.ymd(), memo: isEditOfFile ? `원본 파일 "${job.targetTitle}" 보존 · 한 줄 AI 수정본` : pl.result.summary, tags: isEditOfFile ? ['AI수정본'] : pl.result.tags,
         note: `한 줄 AI ${isEditOfFile ? '수정본' : '신규 생성'} (검토 후 등록)`, aiMeta: { docai: { jobId: job.id, state: 'APPLIED', at: WD.now(), sourceDocId: job.targetDocId || null } },
       });
       docId = d.id; note = `새 문서 등록 → ${WD.folderPath(f)}`;
+      if (pl.evidence?.length) note += ' · ' + await saveEvidence(pl.evidence, d, u);
     } else {
       note = '검토 리포트 확인 완료';
     }
     WD.tx((db) => {
       const j = db.aiJobs.find((x) => x.id === jobId);
-      Object.assign(j, { status: job.intent === 'REVIEW' ? 'REVIEWED' : 'APPLIED', decidedBy: u.id, decidedAt: WD.now(), resultDocId: docId, decisionNote: note });
+      Object.assign(j, { status: job.intent === 'REVIEW' ? 'REVIEWED' : 'APPLIED', decidedBy: u.id, decidedAt: WD.now(), resultDocId: docId, decisionNote: note, resultVersion: job.resultVersion || null });
       WD.audit('AI_APPLY', { type: 'document', id: docId || '', name: job.targetTitle || pl.result?.title || '' }, `${INTENT_LABEL[job.intent]} 승인 · ${note} · "${job.prompt.slice(0, 40)}"`);
     });
     return { docId, note };
+  }
+  /** 영수증 등 증빙 파일을 문서함에 '파일' 문서로 등록하고 원 문서와 연결 */
+  async function saveEvidence(list, d, u) {
+    let n = 0;
+    for (const ev of list) {
+      const rec = await WD.files.get(ev.fileId); if (!rec) continue;
+      WD.wf.createDoc({ title: `증빙_${ev.label}`.slice(0, 100), kind: 'file', folderId: d.folderId, content: { fileId: ev.fileId, name: rec.name, size: rec.size, type: rec.type }, docDate: ev.date || WD.ymd(), memo: `"${d.title}" 증빙 (한 줄 AI 영수증 인식)`, tags: ['증빙', '영수증'], refUrl: `#/doc/${d.id}`, note: '영수증 증빙 자동 등록' });
+      n++;
+    }
+    return `증빙 ${n}건 등록`;
+  }
+  /** 되돌리기: 적용된 AI 수정을 직전 버전 내용으로 새 버전 저장 (이력은 지우지 않음) */
+  function revertJob(jobId) {
+    WD.blockPreview();
+    const u = WD.auth.current();
+    const job = (WD.db.aiJobs || []).find((j) => j.id === jobId);
+    if (!job || job.status !== 'APPLIED' || job.intent !== 'EDIT' || !job.resultVersion) throw new Error('되돌릴 수 있는 적용 작업이 아닙니다. (새로 만든 문서는 문서함에서 직접 정리하세요)');
+    if (!(WD.isTop(u) || job.actorId === u.id || job.decidedBy === u.id)) throw new Error('되돌릴 권한이 없습니다.');
+    const d = WD.doc(job.targetDocId); if (!d) throw new Error('문서가 없습니다.');
+    const prev = WD.versions(d.id).find((v) => v.version === job.resultVersion - 1);
+    if (!prev) throw new Error('직전 버전을 찾지 못했습니다.');
+    WD.wf.saveVersion(d.id, clone(prev.content), `한 줄 AI 수정 되돌리기 (v${job.resultVersion} → v${prev.version} 내용 복원)`);
+    const nv = WD.doc(d.id).version;
+    WD.tx((db) => { const j = db.aiJobs.find((x) => x.id === jobId); j.status = 'REVERTED'; j.revertedAt = WD.now(); j.revertedBy = u.id; WD.audit('AI_REVERT', { type: 'document', id: d.id, name: d.title }, `AI 수정 되돌리기 · v${nv} = v${prev.version} 내용`); });
+    return { docId: d.id, version: nv };
   }
   function rejectJob(jobId, reason = '') {
     WD.blockPreview();
@@ -751,56 +897,20 @@ ${types}
       Object.assign(j, { status: 'REJECTED', decidedBy: u.id, decidedAt: WD.now(), decisionNote: reason || '반려' });
       WD.audit('AI_REJECT', { type: 'document', id: job.targetDocId || '', name: job.targetTitle || '' }, `"${job.prompt.slice(0, 40)}" 반려${reason ? ' · ' + reason : ''}`);
     });
+    if (reason && reason.trim().length >= 4) addLesson({ text: reason.trim(), docType: job.docType, prompt: job.prompt, source: '반려', active: true });
   }
 
   /* =====================================================================
    * 파이프라인: 한 줄 → ①라우팅 → ②양식 매핑 → ③파싱·생성 → ④Diff·검토 → ⑤작업 저장(검토 필요)
    * ===================================================================== */
-  async function run({ prompt, targetId = null, file = null, folderId = null, deep = false, mask = true, onStep = () => {} }) {
-    prompt = String(prompt || '').trim();
-    if (prompt.length < 4) throw new Error('무엇을 할지 한 줄로 적어 주세요. 예) "12월 결과보고서 참여 인원 48명으로 고치고 합계 맞춰 줘"');
-    WD.blockPreview();
-    const u = WD.auth.current(); if (!u) throw new Error('로그인이 필요합니다.');
-    const p = profile();
-    const calls = [];
-    const step = (n, state, detail = '') => onStep(n, state, detail);
+  const todayCount = (uid) => (WD.db?.aiJobs || []).filter((j) => j.actorId === uid && String(j.at).slice(0, 10) === new Date().toISOString().slice(0, 10)).length;
+  function limitFor(u, p = profile()) { const r = WD.effectiveRole ? WD.effectiveRole(u) : u.role; return WD.isTop(u) ? (p.limits.top || 0) : r === 'manager' ? (p.limits.manager || 0) : (p.limits.staff || 0); }
+  function usageToday(u = WD.auth.currentRaw()) { return u ? { used: todayCount(u.id), limit: limitFor(u) } : { used: 0, limit: 0 }; }
 
-    // ① 라우팅
-    step(1, 'run', '요청 의도와 대상 문서를 찾는 중');
-    const rt = await route({ prompt, targetId, file, deep });
-    calls.push(...rt.calls);
-    const target = rt.targets[0]?.doc || null;
-    if ((rt.intent === 'EDIT' || rt.intent === 'REVIEW') && !target && !file) throw new Error('수정·검토할 대상 문서를 찾지 못했습니다. [대상 문서]에서 직접 고르거나 파일을 첨부해 주세요.');
-    if (rt.intent === 'EDIT' && target && !WD.sec.canEdit(target, u) && !['file', 'hwp'].includes(target.kind)) throw new Error(target.locked ? `"${target.title}"은(는) 승인·잠금된 문서라 수정할 수 없습니다. 새 문서로 작성하도록 요청해 보세요.` : `"${target.title}" 편집 권한이 없습니다.`);
-    step(1, 'done', `${INTENT_LABEL[rt.intent]} · ${target ? `"${target.title}"` : file ? `첨부 "${file.name}"` : '새 문서'}${rt.targets.length > 1 ? ` 외 ${rt.targets.length - 1}건` : ''} · ${rt.via === 'ai' ? 'Haiku 분류' : '규칙 분류'}`);
-
-    // ② 양식·규정 매핑
-    step(2, 'run', '조합 표준 양식·규정 불러오는 중');
-    const docType = rt.docType;
-    step(2, 'done', `${docType || '유형 자동'}${docType && p.docTypes[docType] ? ` · 필수 ${p.docTypes[docType].length}항목` : ''}${rt.template ? ` · 양식 "${rt.template.title}"` : ''}${rt.refs.length ? ` · 유사 사례 ${rt.refs.length}건` : ''} · 규정 캐시`);
-
-    // ③ 파싱 · 생성
-    step(3, 'run', '문서 읽는 중');
-    let src = null; const srcs = [];
-    if (file) { src = await extractBlob(file, file.name); src.label = `첨부 ${file.name}`; srcs.push(src); }
-    for (const t of rt.targets) { const s = await extractDoc(t.doc); s.label = t.doc.title; s.doc = t.doc; srcs.push(s); if (!src) src = s; }
-    const tier = rt.tier;
-    let result = null;
-    if (rt.intent === 'EDIT') {
-      step(3, 'run', `${srcs[0].via} → ${p.engine ? (getEngine().mode === 'fallback' ? 'Gemini' : 'Claude ' + (tier === 'heavy' ? 'Opus' : 'Sonnet')) : ''} 수정 중`);
-      if (src.format === 'sheet') result = await editSheet({ prompt, src, docType, tier, mask });
-      else if (src.format === 'image') {
-        result = await createDoc({ prompt: `${prompt}\n(첨부 이미지 문서의 내용을 그대로 옮겨 적되 요청한 부분만 고친 문서를 만든다)`, docType, tier, refs: [], template: null, src, mask });
-      } else result = await editHtml({ prompt, src: src.html ? src : { ...src, html: '', markdown: src.markdown }, docType, tier, mask, title: src.doc?.title || file?.name });
-      calls.push({ step: '③ 수정', ...result.call });
-    } else if (rt.intent === 'CREATE') {
-      step(3, 'run', `${src ? src.via + ' → ' : ''}${getEngine().mode === 'fallback' ? 'Gemini' : 'Claude ' + (tier === 'heavy' ? 'Opus' : 'Sonnet')} 새 문서 작성 중`);
-      result = await createDoc({ prompt, docType, tier, refs: rt.refs, template: rt.template, src, mask });
-      calls.push({ step: '③ 작성', ...result.call });
-    }
-    step(3, 'done', rt.intent === 'REVIEW' ? `${srcs.map((s) => s.via).join(' / ')}` : result.kind === 'sheet' ? `셀 ${result.cellChanges.length}곳 변경` : `${srcs[0]?.via || '새 문서'} → 초안 완성`);
-
-    // ④ Diff · 검증
+  /** 결과 → Diff · 코드 검증 · AI 검토 → 작업 저장 (run · 영수증 등 공용) */
+  async function finalize({ prompt, rt, srcs, src, result, target, file, folderId, deep, mask, calls, step, data = '', regs = '', parent = null, extraJob = {}, extraPayload = {} }) {
+    const p = profile(); const u = WD.auth.current();
+    const docType = rt.docType; const tier = rt.tier;
     step(4, 'run', '변경점 비교 · 합계/날짜/필수값 코드 검증 중');
     const baseYear = +(String(target?.docDate || WD.ymd()).slice(0, 4));
     let diff = null; let reviewTexts = []; let codeIssues = [];
@@ -808,52 +918,138 @@ ${types}
       srcs.forEach((s) => {
         const text = s.format === 'html' ? htmlToText(s.html) : s.markdown;
         const tables = s.format === 'html' ? htmlTables(s.html) : s.format === 'sheet' ? s.sheet.map((x) => sheetAoa(x)) : [];
-        codeIssues.push(...runChecks({ text, tables, docType: srcs.length > 1 ? (detectDocType(s.label || '', p) || docType) : (docType || detectDocType(s.label || '', p)), p, baseYear, label: srcs.length > 1 ? `[${s.label}]` : '문서' }));
+        codeIssues.push(...runChecks({ text, tables, docType: srcs.length > 1 ? (detectDocType(s.label || '', p) || docType) : (docType || detectDocType(s.label || '', p)), p, baseYear, label: srcs.length > 1 ? '[' + s.label + ']' : '문서' }));
         reviewTexts.push({ label: s.label, text: s.markdown, images: s.images });
       });
     } else {
-      const afterText = result.kind === 'sheet' ? result.sheet.map((x) => sheetAoa(x).map((r) => r.join(' | ')).join('\n')).join('\n') : htmlToText(result.html);
+      const sheetText = (sh) => sh.map((x) => sheetAoa(x).map((r) => r.join(' | ')).join('\n')).join('\n');
+      const afterText = result.kind === 'sheet' ? sheetText(result.sheet) : htmlToText(result.html);
       const afterTables = result.kind === 'sheet' ? result.sheet.map((x) => sheetAoa(x)) : htmlTables(result.html);
-      const beforeText = src && rt.intent === 'EDIT' ? (src.format === 'html' ? htmlToText(src.html) : src.format === 'sheet' ? src.sheet.map((x) => sheetAoa(x).map((r) => r.join(' | ')).join('\n')).join('\n') : src.markdown) : null;
+      const beforeText = src && rt.intent === 'EDIT' ? (src.format === 'html' ? htmlToText(src.html) : src.format === 'sheet' ? sheetText(src.sheet) : src.markdown) : (src && parent ? (src.format === 'sheet' ? sheetText(src.sheet) : htmlToText(src.html || '')) : null);
       if (beforeText != null && result.kind !== 'sheet') diff = textDiff(beforeText, afterText);
-      if (result.kind === 'sheet') diff = { cells: result.cellChanges, total: result.cellChanges.length, numChanges: result.cellChanges.filter((c) => num(c.before) !== null || num(c.after) !== null).map((c) => `${c.cell}: ${c.before || '(빈칸)'} → ${c.after}`) };
-      codeIssues = runChecks({ text: afterText, tables: afterTables, docType, before: beforeText, p, baseYear, label: '결과' });
+      if (result.kind === 'sheet') diff = { cells: result.cellChanges, total: result.cellChanges.length, numChanges: result.cellChanges.filter((c) => num(c.before) !== null || num(c.after) !== null).map((c) => c.cell + ': ' + (c.before || '(빈칸)') + ' → ' + c.after) };
+      codeIssues = runChecks({ text: afterText, tables: afterTables, docType, before: rt.intent === 'EDIT' ? beforeText : null, p, baseYear, label: '결과' });
       reviewTexts = [{ label: rt.intent === 'EDIT' ? '수정본' : '신규 초안', text: result.kind === 'sheet' ? sheetToMarkdown(result.sheet) : htmlToMarkdown(result.html) }];
-      if (rt.intent === 'EDIT' && diff?.numChanges?.length) reviewTexts.push({ label: '숫자 변경 내역', text: diff.numChanges.join('\n') });
+      if (diff?.numChanges?.length) reviewTexts.push({ label: '숫자 변경 내역', text: diff.numChanges.join('\n') });
     }
-    step(4, 'run', `코드 검증 ${codeIssues.length}건 · AI 정성 검토 중 (${tier === 'heavy' ? 'Opus 교차검토' : 'Sonnet'})`);
+    step(4, 'run', '코드 검증 ' + codeIssues.length + '건 · AI 정성 검토 중 (' + (tier === 'heavy' ? 'Opus 교차검토' : 'Sonnet') + ')');
     let ai = null;
-    try { ai = await aiReview({ prompt, intent: rt.intent, docType, contents: reviewTexts, codeIssues, tier: rt.intent === 'REVIEW' ? tier : (deep ? 'heavy' : 'main'), mask }); calls.push({ step: '④ 검토', ...ai.call }); }
-    catch (err) { ai = { score: 0, summary: `AI 정성 검토 실패: ${err.message} (코드 검증 결과만 표시)`, issues: [], failed: true }; }
+    try { ai = await aiReview({ prompt, intent: rt.intent, docType, contents: reviewTexts, codeIssues, tier: rt.intent === 'REVIEW' ? tier : (deep ? 'heavy' : 'main'), mask, regs, data }); calls.push({ step: '④ 검토', ...ai.call }); }
+    catch (err) { ai = { score: 0, summary: 'AI 정성 검토 실패: ' + err.message + ' (코드 검증 결과만 표시)', issues: [], failed: true }; }
     const issues = [...codeIssues.map((i) => ({ ...i, code: true })), ...ai.issues].sort((a, b) => ({ high: 0, mid: 1, low: 2 }[a.sev] - { high: 0, mid: 1, low: 2 }[b.sev]));
     const codeScore = scoreOf(codeIssues);
     const score = ai.failed ? codeScore : Math.round((codeScore + ai.score) / 2);
-    step(4, 'done', `검토 ${score}점 · 위험 ${issues.filter((i) => i.sev === 'high').length} · 주의 ${issues.filter((i) => i.sev === 'mid').length}${diff ? ` · 변경 ${diff.total}곳` : ''}`);
+    step(4, 'done', '검토 ' + score + '점 · 위험 ' + issues.filter((i) => i.sev === 'high').length + ' · 주의 ' + issues.filter((i) => i.sev === 'mid').length + (diff ? ' · 변경 ' + diff.total + '곳' : ''));
 
-    // ⑤ 작업 저장 (검토 필요)
     step(5, 'run', '작업 이력 저장 중');
     const e = getEngine();
     const usage = calls.reduce((s, c) => { const uu = c.usage || {}; s.in += uu.input_tokens || 0; s.out += uu.output_tokens || 0; s.cacheRead += uu.cache_read_input_tokens || 0; s.cacheWrite += uu.cache_creation_input_tokens || 0; const pr = PRICE[c.tier] || PRICE.main; s.usd += ((uu.input_tokens || 0) + (uu.cache_creation_input_tokens || 0) * 1.25 + (uu.cache_read_input_tokens || 0) * 0.1) / 1e6 * pr[0] + (uu.output_tokens || 0) / 1e6 * pr[1]; return s; }, { in: 0, out: 0, cacheRead: 0, cacheWrite: 0, usd: 0 });
     const job = {
       id: WD.uid('aij'), at: WD.now(), actorId: u.id, actorName: u.name, prompt, intent: rt.intent, docType, routeVia: rt.via,
-      targetDocId: target?.id || null, targetTitle: target?.title || file?.name || null, targetKind: target?.kind || (file ? 'file' : null), baseVersion: target?.version || null,
+      targetDocId: target?.id || parent?.targetDocId || null, targetTitle: target?.title || parent?.targetTitle || file?.name || null, targetKind: target?.kind || parent?.targetKind || (file ? 'file' : null), baseVersion: parent ? parent.baseVersion : (target?.version || null),
       extraTargets: rt.targets.slice(1).map((t) => ({ id: t.doc.id, title: t.doc.title })),
-      folderId: folderId || target?.folderId || null, title: result?.title || null,
+      folderId: folderId || parent?.folderId || target?.folderId || null, title: result?.title || parent?.title || null,
       status: 'REVIEW_NEEDED', score, high: issues.filter((i) => i.sev === 'high').length, mid: issues.filter((i) => i.sev === 'mid').length,
-      engine: e.mode === 'fallback' ? 'Gemini 대체' : `Claude(${[...new Set(calls.map((c) => c.tier))].join('/')})`, tier,
-      usage, masked: !!mask,
+      engine: e.mode === 'fallback' ? 'Gemini 대체' : 'Claude(' + [...new Set(calls.map((c) => c.tier))].join('/') + ')', tier,
+      usage, masked: !!mask, parentJobId: parent?.id || null, chainRoot: parent ? (parent.chainRoot || parent.id) : null, chainDepth: parent ? (parent.chainDepth || 0) + 1 : 0,
+      editMode: result?.mode || null, usedData: !!data, usedRegs: !!regs, ...extraJob,
     };
-    const payload = { result, diff: diff && { ...diff, rows: diff.rows?.slice(0, 600) }, issues, aiSummary: ai.summary, calls, route: { ...rt, targets: rt.targets.map((t) => ({ id: t.doc.id, title: t.doc.title, via: t.via, score: t.score })), refs: rt.refs.map((r) => ({ id: r.doc.id, title: r.doc.title, score: r.score })), template: rt.template ? { id: rt.template.id, title: rt.template.title } : null, calls: undefined }, sources: srcs.map((s) => ({ label: s.label, via: s.via, format: s.format })) };
+    const payload = { result, diff: diff && { ...diff, rows: diff.rows?.slice(0, 600) }, issues, aiSummary: ai.summary, calls, dataCtx: data ? data.slice(0, 4000) : '', regCtx: regs ? regs.slice(0, 4000) : '', route: { ...rt, targets: rt.targets.map((t) => ({ id: t.doc.id, title: t.doc.title, via: t.via, score: t.score })), refs: rt.refs.map((r) => ({ id: r.doc.id, title: r.doc.title, score: r.score, via: r.via })), template: rt.template ? { id: rt.template.id, title: rt.template.title } : null, calls: undefined }, sources: srcs.map((s) => ({ label: s.label, via: s.via, format: s.format })), ...extraPayload };
     await saveJob(job, payload);
-    step(5, 'done', '검토 필요 상태로 저장 · 원본 보존');
+    if (parent) WD.tx((db) => { const pj = db.aiJobs.find((x) => x.id === parent.id); if (pj && pj.status === 'REVIEW_NEEDED') { pj.status = 'SUPERSEDED'; pj.supersededBy = job.id; } });
+    step(5, 'done', (parent ? '이어서 수정 ' + job.chainDepth + '차 · ' : '') + '검토 필요 상태로 저장 · 원본 보존');
     return { job, payload };
+  }
+
+  /* =====================================================================
+   * 파이프라인: 한 줄 → ①라우팅 → ②양식 매핑 → ③파싱·생성 → ④Diff·검토 → ⑤작업 저장(검토 필요)
+   *   parentJobId: 직전 초안을 이어서 수정 (승인 전 다듬기) / forceIntent·targetIds: 에이전트 도구 호출용
+   * ===================================================================== */
+  async function run({ prompt, targetId = null, targetIds = [], file = null, folderId = null, deep = false, mask = true, onStep = () => {}, forceIntent = null, parentJobId = null }) {
+    prompt = String(prompt || '').trim();
+    if (prompt.length < 2 || (!parentJobId && prompt.length < 4)) throw new Error('무엇을 할지 한 줄로 적어 주세요. 예) "12월 결과보고서 참여 인원 48명으로 고치고 합계 맞춰 줘"');
+    WD.blockPreview();
+    const u = WD.auth.current(); if (!u) throw new Error('로그인이 필요합니다.');
+    const p = profile();
+    const lim = limitFor(u, p); const used = todayCount(u.id);
+    if (lim && used >= lim) throw new Error('오늘 사용 한도(' + lim + '회)를 모두 썼습니다. 내일 다시 쓰거나 대표에게 한도 조정을 요청하세요.');
+    let deepNote = '';
+    if (deep && !WD.isTop(u)) { deep = false; deepNote = ' · 정밀 모드(Opus)는 대표·관리자 전용이라 Sonnet으로 실행'; }
+    const calls = [];
+    const step = (n, state, detail = '') => onStep(n, state, detail);
+
+    // 이어서 수정
+    let parent = null; let parentPl = null;
+    if (parentJobId) {
+      parent = (WD.db.aiJobs || []).find((j) => j.id === parentJobId);
+      if (!parent) throw new Error('이어서 수정할 이전 작업을 찾지 못했습니다.');
+      if (!canDecide(parent, u)) throw new Error('이미 처리된 작업이거나 권한이 없어 이어서 수정할 수 없습니다.');
+      parentPl = await loadPayload(parent);
+      addLesson({ text: prompt, docType: parent.docType, prompt: parent.prompt, source: '후속 수정', active: false });
+    }
+
+    // ① 라우팅
+    step(1, 'run', parent ? '이전 초안을 이어서 수정 준비' : '요청 의도와 대상 문서를 찾는 중');
+    let rt;
+    if (parent && parent.intent !== 'REVIEW') {
+      rt = { intent: parent.intent, via: 'chain', confidence: 1, docType: parent.docType, targets: [], refs: [], template: null, tier: deep ? 'heavy' : (parent.tier || 'main'), calls: [] };
+    } else if (parent && parent.intent === 'REVIEW') {
+      rt = await route({ prompt, targetIds: [parent.targetDocId, ...(parent.extraTargets || []).map((t) => t.id)].filter(Boolean).slice(0, 1), deep, forceIntent: 'EDIT' });
+      prompt = prompt + '\n\n[직전 검토 리포트 지적 사항 — 요청과 관련된 것만 반영]\n' + (parentPl.issues || []).slice(0, 15).map((i) => '- ' + i.cat + ': ' + i.msg + (i.fix ? ' → ' + i.fix : '')).join('\n');
+    } else {
+      rt = await route({ prompt, targetId, targetIds, file, deep, forceIntent });
+    }
+    calls.push(...rt.calls);
+    const target = rt.targets[0]?.doc || null;
+    if (!parent || parent.intent === 'REVIEW') {
+      if ((rt.intent === 'EDIT' || rt.intent === 'REVIEW') && !target && !file) throw new Error('수정·검토할 대상 문서를 찾지 못했습니다. @로 문서를 지정하거나 [대상 문서]에서 고르거나 파일을 첨부해 주세요.');
+      if (rt.intent === 'EDIT' && target && !WD.sec.canEdit(target, u) && !['file', 'hwp'].includes(target.kind)) throw new Error(target.locked ? '"' + target.title + '"은(는) 승인·잠금된 문서라 수정할 수 없습니다. 새 문서로 작성하도록 요청해 보세요.' : '"' + target.title + '" 편집 권한이 없습니다.');
+    }
+    const tgtLabel = parent && parent.intent !== 'REVIEW' ? '이전 초안 "' + (parent.title || parent.targetTitle || '') + '"' : target ? '"' + target.title + '"' : file ? '첨부 "' + file.name + '"' : '새 문서';
+    step(1, 'done', INTENT_LABEL[rt.intent] + ' · ' + tgtLabel + (rt.targets.length > 1 ? ' 외 ' + (rt.targets.length - 1) + '건' : '') + ' · ' + ({ ai: 'Haiku 분류', tool: '도구 지정', chain: '이어서 수정' }[rt.via] || '규칙 분류') + deepNote);
+
+    // ② 양식·규정 매핑 + 실제 데이터 + 근거 규정
+    step(2, 'run', '조합 표준 양식·규정·실제 데이터 불러오는 중');
+    const docType = rt.docType;
+    const data = WD.docai.dataContext ? WD.docai.dataContext({ prompt, docType, user: u }) : '';
+    const regs = WD.docai.regContext ? WD.docai.regContext({ query: prompt + ' ' + (docType || ''), exclude: rt.targets.map((t) => t.doc.id), k: 4 }) : '';
+    step(2, 'done', (docType || '유형 자동') + (docType && p.docTypes[docType] ? ' · 필수 ' + p.docTypes[docType].length + '항목' : '') + (rt.template ? ' · 양식 "' + rt.template.title + '"' : '') + (rt.refs.length ? ' · 참고 ' + rt.refs.length + '건' : '') + (data ? ' · 실제 데이터 연결' : '') + (regs ? ' · 근거 규정' : '') + ' · 규정 캐시');
+
+    // ③ 파싱 · 생성
+    step(3, 'run', '문서 읽는 중');
+    let src = null; const srcs = [];
+    if (parent && parent.intent !== 'REVIEW') {
+      const r0 = parentPl.result;
+      src = r0.kind === 'sheet' ? { format: 'sheet', sheet: clone(r0.sheet), markdown: sheetToMarkdown(r0.sheet), via: '이전 초안' } : { format: 'html', html: r0.html, markdown: htmlToMarkdown(r0.html), via: '이전 초안' };
+      src.label = '이전 초안'; srcs.push(src);
+    }
+    if (file) { const s = await extractBlob(file, file.name); s.label = '첨부 ' + file.name; srcs.push(s); if (!src) src = s; }
+    for (const t of rt.targets) { const s = await extractDoc(t.doc); s.label = t.doc.title; s.doc = t.doc; srcs.push(s); if (!src) src = s; }
+    const tier = rt.tier;
+    const engineName = getEngine().mode === 'fallback' ? 'Gemini' : 'Claude ' + (tier === 'heavy' ? 'Opus' : 'Sonnet');
+    let result = null;
+    if (rt.intent === 'EDIT' || (parent && parent.intent === 'CREATE')) {
+      step(3, 'run', srcs[0].via + ' → ' + engineName + ' 수정 중');
+      if (src.format === 'sheet') result = await editSheet({ prompt, src, docType, tier, mask, data });
+      else if (src.format === 'image') result = await createDoc({ prompt: prompt + '\n(첨부 이미지 문서의 내용을 그대로 옮겨 적되 요청한 부분만 고친 문서를 만든다)', docType, tier, refs: [], template: null, src, mask, data, regs });
+      else result = await editHtml({ prompt, src: src.html ? src : { ...src, html: '', markdown: src.markdown }, docType, tier, mask, title: src.doc?.title || parent?.title || file?.name, data, regs });
+      if (parent && parent.intent === 'CREATE') { result.title = parentPl.result.title; result.summary = parentPl.result.summary; result.tags = parentPl.result.tags; }
+      calls.push({ step: '③ 수정', ...result.call });
+    } else if (rt.intent === 'CREATE') {
+      step(3, 'run', (src ? src.via + ' → ' : '') + engineName + ' 새 문서 작성 중');
+      result = await createDoc({ prompt, docType, tier, refs: rt.refs, template: rt.template, src, mask, data, regs });
+      calls.push({ step: '③ 작성', ...result.call });
+    }
+    step(3, 'done', rt.intent === 'REVIEW' ? srcs.map((s) => s.via).join(' / ') : result.kind === 'sheet' ? '셀 ' + result.cellChanges.length + '곳 변경' : (srcs[0]?.via || '새 문서') + ' → 초안 완성' + ({ section: ' (섹션 단위 수정 ' + (result.touched || []).length + '곳)', slots: ' (필수 항목 슬롯 채우기)', template: ' (표준 양식)' }[result.mode] || ''));
+
+    return finalize({ prompt, rt, srcs, src, result, target, file, folderId, deep, mask, calls, step, data, regs, parent });
   }
 
   WD.docai = {
     DEFAULT_PROFILE, DEFAULT_MODELS, TIER_LABEL, INTENT_LABEL, JOB_STATUS,
     profile, saveProfile, profileBlock, getEngine, saveLocalEngine, engineLabel, llm,
     route, search, detectDocType, extractBlob, extractDoc, runChecks, textDiff, sanitizeHtml, htmlToText, htmlToMarkdown, htmlTables, sheetToMarkdown, maskPII,
-    run, jobs, loadPayload, applyJob, rejectJob, canDecide,
+    run, finalize, jobs, loadPayload, applyJob, rejectJob, revertJob, canDecide, addLesson, usageToday, claudeFetch, splitSections, sheetAoa, aoaToSheet, cellRef, colName, grams, num, pick, parseJson, docPlain, getProfileRaw: () => WD.db?.docaiProfile || null,
     async health() { const e = getEngine(); if (e.mode !== 'proxy') return null; const r = await fetch(`${e.proxyUrl}/health`); return r.json(); },
   };
 })();
