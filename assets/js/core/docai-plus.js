@@ -288,6 +288,8 @@
   const jobBrief = (j) => ({ job_id: j.id, intent: D.INTENT_LABEL[j.intent], title: j.title || j.targetTitle, status: (D.JOB_STATUS[j.status] || [j.status])[0], score: j.score, high_risk: j.high, open_link: `#/ai?tab=docai&job=${j.id}` });
   async function execTool(name, args, ctx) {
     const u = WD.auth.currentRaw();
+    // ⑪ 하네스: 역할별 도구 권한 (docai-learn.js 설정)
+    if (D.canUseTool && !D.canUseTool(name, u)) return { error: `'${name}' 도구는 현재 역할에서 쓸 수 없습니다 (하네스 정책: ${D.LEVEL_LABEL?.[D.TOOL_LEVEL?.[name]] || name}). 사용자에게 대표·관리자 권한이 필요하다고 안내하세요.` };
     try {
       switch (name) {
         case 'search_documents': return D.search(String(args.query || ''), { limit: Math.min(+args.limit || 5, 10) }).map((r) => ({ id: r.doc.id, title: r.doc.title, kind: r.doc.kind, folder: WD.folderPath(r.doc.folderId), status: WD.STATUS[r.doc.status]?.label, version: r.doc.version, score: r.score }));
@@ -296,7 +298,8 @@
         case 'get_data': return getData(args);
         case 'ask_regulation': { const h = askRegulation(String(args.query || ''), { k: 4 }); return h.length ? h.map((c) => ({ document: c.title, section: c.head, text: c.text })) : { result: '등록된 규정·지침 문서에서 관련 조항을 찾지 못했습니다. (제목이나 태그에 규정/지침/정관/요강이 들어간 문서가 색인됩니다)' }; }
         case 'create_document': case 'edit_document': case 'review_documents': case 'revise_draft': {
-          if (ctx.writes >= 3) return { error: '한 번의 대화에서 초안은 최대 3건까지 만들 수 있습니다.' };
+          const maxW = D.harnessGet ? D.harnessGet().maxWrites : 3;
+          if (ctx.writes >= maxW) return { error: `한 번의 대화에서 초안은 최대 ${maxW}건까지 만들 수 있습니다. (하네스 정책)` };
           ctx.writes++;
           const common = { mask: true, onStep: (n, st, dt) => ctx.onStep && ctx.onStep(`${name} · ${n}단계 ${dt || ''}`) };
           let out;
@@ -308,7 +311,7 @@
           const top = (out.payload.issues || []).filter((i) => i.sev !== 'low').slice(0, 5).map((i) => `${i.cat}: ${i.msg}`);
           return { ...jobBrief(out.job), changes: out.payload.result?.changes || [], top_issues: top, note: '검토 필요 상태로 저장됨. 사용자가 결과 카드에서 [승인·적용]해야 반영됨.' };
         }
-        default: return { error: `알 수 없는 도구: ${name}` };
+        default: if (D.extraTools && D.extraTools[name]) return await D.extraTools[name](args, ctx); return { error: `알 수 없는 도구: ${name}` };
       }
     } catch (err) { return { error: err.message }; }
   }
@@ -316,7 +319,8 @@
     return `너는 우리두리사회적협동조합 문서관리시스템의 "우리두리 AI" 문서 에이전트다. 오늘은 ${WD.ymd()}이다.
 - 사용자의 요청을 도구로 처리한다. 문서 작성·수정·검토 요청이면 해당 쓰기 도구를 호출하고, 대상 문서가 불분명하면 search_documents로 먼저 찾는다.
 - 쓰기 도구 결과는 항상 "검토 필요" 초안이다. 절대 "적용했다/저장했다/반영했다"고 말하지 말고 "초안을 만들었으니 결과 카드에서 확인 후 승인하세요"라고 안내한다.
-- 인원·금액은 get_data나 문서 원문 값만 쓴다. 규정 판단이 필요하면 ask_regulation을 쓴다.
+- 인원·금액은 get_data나 문서 원문 값만 쓴다. 규정 판단이 필요하면 ask_regulation을, 절차·내부 용어·과거 사례 질문은 ask_knowledge를 쓰고 출처를 밝힌다. 자료에 없으면 지어내지 말고 없다고 말한다.
+- 마감 등록은 add_deadline, 일정·메일은 calendar_link·email_draft_link로 링크만 만든다(보내기·저장은 사람이). Slack 알림은 queue_notification으로 대기열에만 넣는다.
 - "그거", "방금 것", "더 짧게" 같은 후속 요청은 [최근 초안]의 job_id로 revise_draft를 호출한다.
 - 최종 답변은 한국어로 3~6줄: 무엇을 했는지, 검토 점수·위험 항목 핵심, 다음 할 일.
 ${ctx.mentions.length ? `[사용자가 @로 지정한 문서]\n${ctx.mentions.map((m) => `- ${m.id}: ${m.title} (${m.kind})`).join('\n')}` : ''}
@@ -336,7 +340,7 @@ ${ctx.recent.length ? `[최근 초안]\n${ctx.recent.map((j) => `- ${j.job_id}: 
       while (msgs.length && msgs[0].role !== 'user') msgs.shift();
       for (let i = 0; i < 7; i++) {
         onStep && onStep(i ? '도구 결과 정리 중' : '요청 분석 중');
-        const data = await D.claudeFetch({ model: e.models.main, max_tokens: 2500, system: [{ type: 'text', text: D.profileBlock(), cache_control: { type: 'ephemeral' } }, { type: 'text', text: sys }], tools: TOOLS, messages: msgs });
+        const data = await D.claudeFetch({ model: e.models.main, max_tokens: 2500, system: [{ type: 'text', text: D.profileBlock(), cache_control: { type: 'ephemeral' } }, { type: 'text', text: sys }], tools: D.toolsFor ? D.toolsFor(u) : TOOLS, messages: msgs });
         const uses = (data.content || []).filter((b) => b.type === 'tool_use');
         text = (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim() || text;
         if (data.stop_reason !== 'tool_use' || !uses.length) break;
@@ -347,7 +351,7 @@ ${ctx.recent.length ? `[최근 초안]\n${ctx.recent.map((j) => `- ${j.job_id}: 
       }
     } else {
       // 내장 Gemini: JSON 플래너 프로토콜 (도구 1개씩 호출 → 결과를 다음 턴에 제공)
-      const toolDoc = TOOLS.map((t) => `- ${t.name}(${Object.keys(t.input_schema.properties).join(', ')}): ${t.description}`).join('\n');
+      const toolDoc = (D.toolsFor ? D.toolsFor(u) : TOOLS).map((t) => `- ${t.name}(${Object.keys(t.input_schema.properties).join(', ')}): ${t.description}`).join('\n');
       const scratch = [];
       for (let i = 0; i < 6; i++) {
         onStep && onStep(i ? '도구 결과 정리 중' : '요청 분석 중');

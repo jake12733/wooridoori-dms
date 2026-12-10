@@ -122,8 +122,9 @@ ${types}
   /** ⑤ 교정 학습: 반려 사유·후속 수정에서 모은 '반복 금지' 사례 (대표가 설정에서 켜고 끔) */
   function lessonBlock() {
     const ls = (WD.db?.docaiLessons || []).filter((l) => l.active).slice(0, 20);
-    if (!ls.length) return '';
-    return `\n\n## 우리 조합 교정 노트 (과거에 지적받은 점, 반복 금지)\n${ls.map((l) => `- ${l.docType ? `[${l.docType}] ` : ''}${l.text}`).join('\n')}`;
+    const gl = WD.docai?.glossaryBlock ? WD.docai.glossaryBlock() : ''; // ⑥ 용어집 (docai-learn.js)
+    if (!ls.length) return gl;
+    return `\n\n## 우리 조합 교정 노트 (과거에 지적받은 점, 반복 금지)\n${ls.map((l) => `- ${l.docType ? `[${l.docType}] ` : ''}${l.text}`).join('\n')}` + gl;
   }
   function addLesson({ text, docType = null, prompt = '', source = '반려', active = true }) {
     text = String(text || '').trim(); if (text.length < 3) return;
@@ -192,7 +193,7 @@ ${types}
     } finally { clearTimeout(timer); }
   }
 
-  async function llm({ tier = 'main', cached = profileBlock(), system = '', prompt = '', json = false, maxTokens = 4096, images = [], timeoutMs = 120000 }) {
+  async function llm({ tier = 'main', cached = profileBlock(), system = '', prompt = '', json = false, maxTokens = 4096, images = [], timeoutMs = 120000, useTuned = true }) {
     const e = getEngine();
     const t0 = performance.now();
     const fin = (text, model, engine, usage = null) => {
@@ -201,6 +202,11 @@ ${types}
       return out;
     };
     const jsonNote = json ? '\n\n반드시 설명 없이 JSON 객체 하나만 출력하세요.' : '';
+    // ④ 파인튜닝 모델: 켜져 있으면 작성·수정(main)은 튜닝 모델로 먼저 시도 → 실패하면 기본 모델 (검토·분류는 기본 모델 유지)
+    if (useTuned && tier === 'main' && !images.length && WD.docai?.tunedActive?.()) {
+      try { const r = await WD.docai.tunedCall({ system: `${cached}\n\n${system}`, prompt: prompt + jsonNote, json, maxTokens, timeoutMs }); return fin(r.text, r.model, 'tuned'); }
+      catch (err) { console.warn('[docai] 튜닝 모델 실패 → 기본 모델', err); }
+    }
     if (e.mode !== 'fallback') {
       const model = e.models[tier] || DEFAULT_MODELS[tier];
       const body = {
@@ -395,8 +401,14 @@ ${types}
     else if (hit.REVIEW) { intent = 'REVIEW'; confidence = 0.7; }
     let docType = detectDocType(prompt, p);
     const calls = [];
+    // (머신러닝) 규칙이 애매하면 승인 이력으로 학습한 자체 분류기 먼저 → 확신이 높으면 Haiku 호출 생략
+    if ((!intent || confidence < 0.7 || (forceIntent && !docType)) && WD.docai?.mlRouteHint) {
+      const m = WD.docai.mlRouteHint(prompt);
+      if (m?.intent) { intent = m.intent.label; via = 'ml'; confidence = m.intent.p; }
+      if (!docType && m?.docType && m.docType.p >= 0.6 && p.docTypes[m.docType.label]) docType = m.docType.label;
+    }
     // 규칙으로 판단이 애매하면 Haiku(light)로 분류
-    if (!intent || confidence < 0.7) {
+    if ((!intent || confidence < 0.7) && (!forceIntent || !docType)) {
       const r = await llm({
         tier: 'light', json: true, maxTokens: 300,
         system: '너는 문서 작업 요청 분류기다.',
@@ -532,6 +544,23 @@ ${types}
     if (cur.html.trim()) secs.push(cur);
     return secs.map((s, i) => ({ ...s, id: `S${i + 1}` }));
   }
+  /* ---- 생성·수정 프롬프트 빌더: 운영 호출과 파인튜닝 학습 데이터(docai-learn.js)가 같은 모양을 쓰도록 한 곳에 둠 ---- */
+  function createMsg({ prompt, docType, data = '', regs = '', tplTxt = '', refTxt = '', srcTxt = '', today = WD.ymd() }) {
+    const p = profile(); const req = docType && p.docTypes[docType] ? p.docTypes[docType] : [];
+    return {
+      system: `작업: 신규 문서 작성(CREATE). 문서 유형: ${docType || '요청에 맞게 판단'}. ${req.length ? `필수 항목(${req.join(', ')})을 모두 소제목 또는 표 항목으로 포함한다.` : ''} 표준 양식이 주어지면 그 구조를 그대로 따른다. 참고 사례는 문체·구성만 참고하고 수치는 복사하지 않는다.`,
+      prompt: `[작성 요청]\n${prompt}\n\n[오늘 날짜] ${today}\n${data}${regs}${tplTxt}\n${refTxt}\n${srcTxt}\n\n아래 형식 그대로 출력하라.\n<<<TITLE\n문서 제목\nTITLE>>>\n<<<SUMMARY\n2문장 요약\nSUMMARY>>>\n<<<TAGS\n태그1, 태그2, 태그3\nTAGS>>>\n<<<HTML\n(완성된 문서 HTML. 표가 필요하면 <table>)\nHTML>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳)\nCHECK>>>`,
+    };
+  }
+  function editMsg({ prompt, docType, title = '', data = '', regs = '', body = '', isHtml = true }) {
+    return {
+      system: `작업: 기존 문서 수정(EDIT). 문서 유형: ${docType || '일반'}. 요청된 부분만 고치고 나머지 문장·표·수치는 그대로 둔다. 요청에 직접 적힌 값과, 그 값 때문에 계산상 반드시 바뀌는 합계·소계만 고친다. 수량·단가·다른 항목 금액 등은 관련 있어 보여도 바꾸지 말고 확인 사항에 '함께 바꿀지 확인: …'으로 남긴다. 숫자 표기(쉼표·단위)와 문장은 원문 형식을 그대로 유지한다.`,
+      prompt: `[수정 요청]\n${prompt}\n\n[수정 범위 규칙 — 반드시 지킬 것]\n요청에 직접 적힌 값과, 그 값 때문에 계산상 반드시 바뀌는 합계·소계만 고친다. 수량·단가·다른 항목 금액 등은 관련 있어 보여도 바꾸지 말고 확인 사항에 '함께 바꿀지 확인: …'으로 남긴다. 숫자 표기(쉼표·단위)와 문장은 원문 형식을 그대로 유지한다.\n\n[문서 제목] ${title || ''}\n${data || ''}${regs || ''}\n[원문 ${isHtml ? 'HTML' : '텍스트'}]\n${body}\n\n아래 형식 그대로 출력하라.\n<<<HTML\n(수정 완료된 전체 문서 HTML)\nHTML>>>\n<<<CHANGES\n- 바꾼 내용 한 줄씩\nCHANGES>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳 등), 없으면 비움\nCHECK>>>`,
+    };
+  }
+  /** 승인된 결과 → 모델이 냈어야 할 정답 텍스트 (학습 데이터의 출력) */
+  function createTarget(r) { return `<<<TITLE\n${r.title || ''}\nTITLE>>>\n<<<SUMMARY\n${r.summary || ''}\nSUMMARY>>>\n<<<TAGS\n${(r.tags || []).join(', ')}\nTAGS>>>\n<<<HTML\n${r.html || ''}\nHTML>>>\n<<<CHECK\n${(r.checks || []).map((c) => '- ' + c).join('\n')}\nCHECK>>>`; }
+  function editTarget(r) { return `<<<HTML\n${r.html || ''}\nHTML>>>\n<<<CHANGES\n${(r.changes || []).map((c) => '- ' + c).join('\n')}\nCHANGES>>>\n<<<CHECK\n${(r.checks || []).map((c) => '- ' + c).join('\n')}\nCHECK>>>`; }
   async function editHtmlSections({ prompt, src, docType, tier, mask, title, data, regs }) {
     const secs = splitSections(src.html);
     const list = secs.map((s) => `[${s.id}] ${s.head}\n${mask ? maskPII(s.html) : s.html}`).join('\n\n');
@@ -555,16 +584,12 @@ ${types}
     return { kind: 'doc', html, mode: 'section', sections: secs.length, touched, changes: (r.data.changes || []).map(String), checks: (r.data.checks || []).map(String), call: pick(r) };
   }
   async function editHtml({ prompt, src, docType, tier, mask, title, data = '', regs = '' }) {
-    if (src.html && splitSections(src.html).length >= 4 && htmlToText(src.html).length > 1800) {
+    if (src.html && splitSections(src.html).length >= 4 && htmlToText(src.html).length > 1800 && !WD.docai?.tunedActive?.()) {
       try { return await editHtmlSections({ prompt, src, docType, tier, mask, title, data, regs }); }
       catch (err) { console.warn('[docai] 섹션 수정 실패 → 전체 수정', err); }
     }
     const body = mask ? maskPII(src.html || src.markdown) : (src.html || src.markdown);
-    const r = await llm({
-      tier, maxTokens: 16000,
-      system: `작업: 기존 문서 수정(EDIT). 문서 유형: ${docType || '일반'}. 요청된 부분만 고치고 나머지 문장·표·수치는 그대로 둔다. 요청에 직접 적힌 값과, 그 값 때문에 계산상 반드시 바뀌는 합계·소계만 고친다. 수량·단가·다른 항목 금액 등은 관련 있어 보여도 바꾸지 말고 확인 사항에 '함께 바꿀지 확인: …'으로 남긴다. 숫자 표기(쉼표·단위)와 문장은 원문 형식을 그대로 유지한다.`,
-      prompt: `[수정 요청]\n${prompt}\n\n[수정 범위 규칙 — 반드시 지킬 것]\n요청에 직접 적힌 값과, 그 값 때문에 계산상 반드시 바뀌는 합계·소계만 고친다. 수량·단가·다른 항목 금액 등은 관련 있어 보여도 바꾸지 말고 확인 사항에 '함께 바꿀지 확인: …'으로 남긴다. 숫자 표기(쉼표·단위)와 문장은 원문 형식을 그대로 유지한다.\n\n[문서 제목] ${title || ''}\n${data || ''}${regs || ''}\n[원문 ${src.html ? 'HTML' : '텍스트'}]\n${body}\n\n아래 형식 그대로 출력하라.\n<<<HTML\n(수정 완료된 전체 문서 HTML)\nHTML>>>\n<<<CHANGES\n- 바꾼 내용 한 줄씩\nCHANGES>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳 등), 없으면 비움\nCHECK>>>`,
-    });
+    const r = await llm({ tier, maxTokens: 16000, ...editMsg({ prompt, docType, title, data, regs, body, isHtml: !!src.html }) });
     const html = sanitizeHtml(stripFences(between(r.text, 'HTML') || r.text));
     if (!html) throw new Error('AI가 수정본을 만들지 못했습니다. 요청을 조금 더 구체적으로 적어 주세요.');
     return { kind: 'doc', html, mode: 'full', changes: lines(between(r.text, 'CHANGES')), checks: lines(between(r.text, 'CHECK')), call: pick(r) };
@@ -614,19 +639,14 @@ ${types}
   }
   async function createDoc({ prompt, docType, tier, refs, template, src, mask, data = '', regs = '' }) {
     const p = profile();
-    if (!template && docType && p.docTypes[docType]) {
+    if (!template && docType && p.docTypes[docType] && !WD.docai?.tunedActive?.()) { // 튜닝 모델은 학습 때와 같은 자유 형식으로만 호출
       try { return await createDocSlots({ prompt, docType, tier, refs, src, mask, data, regs }); }
       catch (err) { console.warn('[docai] 슬롯 생성 실패 → 자유 생성', err); }
     }
-    const req = docType && p.docTypes[docType] ? p.docTypes[docType] : [];
     const refTxt = refs.slice(0, 3).map((r, i) => `--- 참고 사례 ${i + 1}: ${r.doc.title}\n${docPlain(r.doc, 1200)}`).join('\n');
     const tplTxt = template ? `--- 조합 표준 양식: ${template.title}\n${htmlToMarkdown(template.content).slice(0, 3000)}` : '';
     const srcTxt = src ? `--- 첨부 원자료 (${src.via})\n${(mask ? maskPII(src.markdown) : src.markdown).slice(0, 30000)}` : '';
-    const r = await llm({
-      tier, maxTokens: 12000, images: src?.images || [],
-      system: `작업: 신규 문서 작성(CREATE). 문서 유형: ${docType || '요청에 맞게 판단'}. ${req.length ? `필수 항목(${req.join(', ')})을 모두 소제목 또는 표 항목으로 포함한다.` : ''} 표준 양식이 주어지면 그 구조를 그대로 따른다. 참고 사례는 문체·구성만 참고하고 수치는 복사하지 않는다.`,
-      prompt: `[작성 요청]\n${prompt}\n\n[오늘 날짜] ${WD.ymd()}\n${data}${regs}${tplTxt}\n${refTxt}\n${srcTxt}\n\n아래 형식 그대로 출력하라.\n<<<TITLE\n문서 제목\nTITLE>>>\n<<<SUMMARY\n2문장 요약\nSUMMARY>>>\n<<<TAGS\n태그1, 태그2, 태그3\nTAGS>>>\n<<<HTML\n(완성된 문서 HTML. 표가 필요하면 <table>)\nHTML>>>\n<<<CHECK\n- 사람이 확인해야 할 점([확인 필요] 표시한 곳)\nCHECK>>>`,
-    });
+    const r = await llm({ tier, maxTokens: 12000, images: src?.images || [], ...createMsg({ prompt, docType, data, regs, tplTxt, refTxt, srcTxt }) });
     const html = sanitizeHtml(stripFences(between(r.text, 'HTML') || r.text));
     return {
       kind: 'doc', html, mode: template ? 'template' : 'free',
@@ -801,7 +821,7 @@ ${types}
     const p = profile();
     const body = contents.map((c) => `=== ${c.label} ===\n${(mask ? maskPII(c.text) : c.text).slice(0, 60000)}`).join('\n\n');
     const r = await llm({
-      tier, json: true, maxTokens: 4000, images: contents.flatMap((c) => c.images || []),
+      tier, json: true, maxTokens: 4000, images: contents.flatMap((c) => c.images || []), useTuned: false,
       system: `작업: 행정 문서 검토(REVIEW). 문서 유형: ${docType || '일반'}. ${contents.length > 1 ? '여러 문서 사이의 금액·인원·날짜·사업명 불일치를 교차검증하는 것이 핵심이다.' : ''} 코드 검증에서 이미 찾은 항목은 반복하지 말고, 문맥상 오류·누락·규정 위반 소지·모호한 표현·사실관계 불일치를 찾는다. 확실하지 않으면 severity를 low로 둔다.`,
       prompt: `${regs}${data}[사용자 요청] ${prompt}\n[작업 종류] ${INTENT_LABEL[intent]}\n[필수 항목] ${(p.docTypes[docType] || []).join(', ') || '-'}\n[코드 검증 결과(중복 금지)]\n${codeIssues.map((i) => `- ${i.cat}: ${i.msg}`).join('\n') || '- 없음'}\n\n[검토 대상]\n${body}\n\nJSON 형식: {"score":0~100,"summary":"총평 2문장","issues":[{"severity":"high|mid|low","category":"분류","location":"위치(문단·표·셀)","message":"문제","suggestion":"고칠 방법"}]}`,
     });
@@ -918,7 +938,7 @@ ${types}
   function usageToday(u = WD.auth.currentRaw()) { return u ? { used: todayCount(u.id), limit: limitFor(u) } : { used: 0, limit: 0 }; }
 
   /** 결과 → Diff · 코드 검증 · AI 검토 → 작업 저장 (run · 영수증 등 공용) */
-  async function finalize({ prompt, rt, srcs, src, result, target, file, folderId, deep, mask, calls, step, data = '', regs = '', parent = null, extraJob = {}, extraPayload = {} }) {
+  async function finalize({ prompt, rt, srcs, src, result, target, file, folderId, deep, mask, calls, step, data = '', regs = '', parent = null, extraJob = {}, extraPayload = {}, evalMode = false }) {
     const p = profile(); const u = WD.auth.current();
     const docType = rt.docType; const tier = rt.tier;
     step(4, 'run', '변경점 비교 · 합계/날짜/필수값 코드 검증 중');
@@ -971,6 +991,7 @@ ${types}
       editMode: result?.mode || null, usedData: !!data, usedRegs: !!regs, ...extraJob,
     };
     const payload = { result, diff: diff && { ...diff, rows: diff.rows?.slice(0, 600) }, issues, aiSummary: ai.summary, calls, dataCtx: data ? data.slice(0, 4000) : '', regCtx: regs ? regs.slice(0, 4000) : '', route: { ...rt, targets: rt.targets.map((t) => ({ id: t.doc.id, title: t.doc.title, via: t.via, score: t.score })), refs: rt.refs.map((r) => ({ id: r.doc.id, title: r.doc.title, score: r.score, via: r.via })), template: rt.template ? { id: rt.template.id, title: rt.template.title } : null, calls: undefined }, sources: srcs.map((s) => ({ label: s.label, via: s.via, format: s.format })), ...extraPayload };
+    if (evalMode) { step(5, 'done', '평가 모드 · 저장하지 않음'); return { job: { ...job, evalMode: true }, payload }; }
     await saveJob(job, payload);
     if (parent) WD.tx((db) => { const pj = db.aiJobs.find((x) => x.id === parent.id); if (pj && pj.status === 'REVIEW_NEEDED') { pj.status = 'SUPERSEDED'; pj.supersededBy = job.id; } });
     step(5, 'done', (parent ? '이어서 수정 ' + job.chainDepth + '차 · ' : '') + '검토 필요 상태로 저장 · 원본 보존');
@@ -981,14 +1002,15 @@ ${types}
    * 파이프라인: 한 줄 → ①라우팅 → ②양식 매핑 → ③파싱·생성 → ④Diff·검토 → ⑤작업 저장(검토 필요)
    *   parentJobId: 직전 초안을 이어서 수정 (승인 전 다듬기) / forceIntent·targetIds: 에이전트 도구 호출용
    * ===================================================================== */
-  async function run({ prompt, targetId = null, targetIds = [], file = null, folderId = null, deep = false, mask = true, onStep = () => {}, forceIntent = null, parentJobId = null }) {
+  async function run({ prompt, targetId = null, targetIds = [], file = null, folderId = null, deep = false, mask = true, onStep = () => {}, forceIntent = null, parentJobId = null, evalMode = false }) {
     prompt = String(prompt || '').trim();
     if (prompt.length < 2 || (!parentJobId && prompt.length < 4)) throw new Error('무엇을 할지 한 줄로 적어 주세요. 예) "12월 결과보고서 참여 인원 48명으로 고치고 합계 맞춰 줘"');
     WD.blockPreview();
     const u = WD.auth.current(); if (!u) throw new Error('로그인이 필요합니다.');
     const p = profile();
     const lim = limitFor(u, p); const used = todayCount(u.id);
-    if (lim && used >= lim) throw new Error('오늘 사용 한도(' + lim + '회)를 모두 썼습니다. 내일 다시 쓰거나 대표에게 한도 조정을 요청하세요.');
+    if (evalMode && !WD.isTop(u)) throw new Error('평가 모드는 대표·관리자만 쓸 수 있습니다.');
+    if (!evalMode && lim && used >= lim) throw new Error('오늘 사용 한도(' + lim + '회)를 모두 썼습니다. 내일 다시 쓰거나 대표에게 한도 조정을 요청하세요.');
     let deepNote = '';
     if (deep && !WD.isTop(u)) { deep = false; deepNote = ' · 정밀 모드(Opus)는 대표·관리자 전용이라 Sonnet으로 실행'; }
     const calls = [];
@@ -1001,7 +1023,7 @@ ${types}
       if (!parent) throw new Error('이어서 수정할 이전 작업을 찾지 못했습니다.');
       if (!canDecide(parent, u)) throw new Error('이미 처리된 작업이거나 권한이 없어 이어서 수정할 수 없습니다.');
       parentPl = await loadPayload(parent);
-      addLesson({ text: prompt, docType: parent.docType, prompt: parent.prompt, source: '후속 수정', active: false });
+      if (!evalMode) addLesson({ text: prompt, docType: parent.docType, prompt: parent.prompt, source: '후속 수정', active: false });
     }
 
     // ① 라우팅
@@ -1022,14 +1044,15 @@ ${types}
       if (rt.intent === 'EDIT' && target && !WD.sec.canEdit(target, u) && !['file', 'hwp'].includes(target.kind)) throw new Error(target.locked ? '"' + target.title + '"은(는) 승인·잠금된 문서라 수정할 수 없습니다. 새 문서로 작성하도록 요청해 보세요.' : '"' + target.title + '" 편집 권한이 없습니다.');
     }
     const tgtLabel = parent && parent.intent !== 'REVIEW' ? '이전 초안 "' + (parent.title || parent.targetTitle || '') + '"' : target ? '"' + target.title + '"' : file ? '첨부 "' + file.name + '"' : '새 문서';
-    step(1, 'done', INTENT_LABEL[rt.intent] + ' · ' + tgtLabel + (rt.targets.length > 1 ? ' 외 ' + (rt.targets.length - 1) + '건' : '') + ' · ' + ({ ai: 'Haiku 분류', tool: '도구 지정', chain: '이어서 수정' }[rt.via] || '규칙 분류') + deepNote);
+    step(1, 'done', INTENT_LABEL[rt.intent] + ' · ' + tgtLabel + (rt.targets.length > 1 ? ' 외 ' + (rt.targets.length - 1) + '건' : '') + ' · ' + ({ ai: 'Haiku 분류', tool: '도구 지정', chain: '이어서 수정', ml: '자체 학습 분류기 ' + Math.round(rt.confidence * 100) + '%' }[rt.via] || '규칙 분류') + deepNote);
 
     // ② 양식·규정 매핑 + 실제 데이터 + 근거 규정
     step(2, 'run', '조합 표준 양식·규정·실제 데이터 불러오는 중');
     const docType = rt.docType;
     const data = WD.docai.dataContext ? WD.docai.dataContext({ prompt, docType, user: u }) : '';
-    const regs = WD.docai.regContext ? WD.docai.regContext({ query: prompt + ' ' + (docType || ''), exclude: rt.targets.map((t) => t.doc.id), k: 4 }) : '';
-    step(2, 'done', (docType || '유형 자동') + (docType && p.docTypes[docType] ? ' · 필수 ' + p.docTypes[docType].length + '항목' : '') + (rt.template ? ' · 양식 "' + rt.template.title + '"' : '') + (rt.refs.length ? ' · 참고 ' + rt.refs.length + '건' : '') + (data ? ' · 실제 데이터 연결' : '') + (regs ? ' · 근거 규정' : '') + ' · 규정 캐시');
+    const shots = WD.docai.fewShot ? WD.docai.fewShot({ prompt, docType, intent: parent && parent.intent !== 'REVIEW' ? 'EDIT' : rt.intent }) : ''; // 승인된 과거 사례 (few-shot)
+    const regs = (WD.docai.regContext ? WD.docai.regContext({ query: prompt + ' ' + (docType || ''), exclude: rt.targets.map((t) => t.doc.id), k: 4 }) : '') + shots;
+    step(2, 'done', (docType || '유형 자동') + (docType && p.docTypes[docType] ? ' · 필수 ' + p.docTypes[docType].length + '항목' : '') + (rt.template ? ' · 양식 "' + rt.template.title + '"' : '') + (rt.refs.length ? ' · 참고 ' + rt.refs.length + '건' : '') + (data ? ' · 실제 데이터 연결' : '') + (regs && regs !== shots ? ' · 근거 규정' : '') + (shots ? ' · 승인 사례 참고' : '') + ' · 규정 캐시');
 
     // ③ 파싱 · 생성
     step(3, 'run', '문서 읽는 중');
@@ -1058,14 +1081,14 @@ ${types}
     }
     step(3, 'done', rt.intent === 'REVIEW' ? srcs.map((s) => s.via).join(' / ') : result.kind === 'sheet' ? '셀 ' + result.cellChanges.length + '곳 변경' : (srcs[0]?.via || '새 문서') + ' → 초안 완성' + ({ section: ' (섹션 단위 수정 ' + (result.touched || []).length + '곳)', slots: ' (필수 항목 슬롯 채우기)', template: ' (표준 양식)' }[result.mode] || ''));
 
-    return finalize({ prompt, rt, srcs, src, result, target, file, folderId, deep, mask, calls, step, data, regs, parent });
+    return finalize({ prompt, rt, srcs, src, result, target, file, folderId, deep, mask, calls, step, data, regs, parent, evalMode });
   }
 
   WD.docai = {
     DEFAULT_PROFILE, DEFAULT_MODELS, TIER_LABEL, INTENT_LABEL, JOB_STATUS,
     profile, saveProfile, profileBlock, getEngine, saveLocalEngine, engineLabel, llm,
     route, search, detectDocType, extractBlob, extractDoc, runChecks, textDiff, sanitizeHtml, htmlToText, htmlToMarkdown, htmlTables, sheetToMarkdown, maskPII,
-    run, finalize, jobs, loadPayload, applyJob, rejectJob, revertJob, canDecide, addLesson, usageToday, claudeFetch, splitSections, sheetAoa, aoaToSheet, cellRef, colName, grams, num, pick, parseJson, docPlain, getProfileRaw: () => WD.db?.docaiProfile || null,
+    run, finalize, createMsg, editMsg, createTarget, editTarget, jobs, loadPayload, applyJob, rejectJob, revertJob, canDecide, addLesson, usageToday, claudeFetch, splitSections, sheetAoa, aoaToSheet, cellRef, colName, grams, num, pick, parseJson, docPlain, getProfileRaw: () => WD.db?.docaiProfile || null,
     async health() { const e = getEngine(); if (e.mode !== 'proxy') return null; const r = await fetch(`${e.proxyUrl}/health`); return r.json(); },
   };
 })();
