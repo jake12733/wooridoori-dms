@@ -1159,3 +1159,33 @@ select.sm { padding: 4px 8px; font-size: 12.5px; border-radius: 8px; border: 1px
 .dai-reg { border-left: 3px solid var(--g5); padding: 6px 10px; margin-bottom: 8px; background: var(--g0); border-radius: 0 8px 8px 0; }
 .dai-reg p { margin: 4px 0 0; }
 @media (max-width: 720px) { .dai-u, .dai-b { max-width: 100%; } .dai-mention { min-width: 0; left: 0; right: 0; } }
+
+/* ---- DocAI 3차: AI 학습 센터 · 프롬프트 도우미 · 결과 평가 ---- */
+.tag.info { background: var(--blue-l); color: var(--blue); border-color: #cfe0f5; }
+.dai-hints { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; min-height: 0; }
+.dai-hints:empty { display: none; }
+.dai-hint { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 3px 8px; border-radius: 999px; background: var(--g0); color: var(--ink2); border: 1px solid var(--line2); }
+.dai-hint.mid { background: var(--amber-l); color: var(--amber-d); border-color: #f0dcb0; }
+.dai-hint.high { background: var(--red-l); color: var(--red); border-color: #f2cfc9; }
+.dai-hint.ok { background: var(--g1); color: var(--g7); }
+.dai-rate { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.dai-tool-learn { border-color: var(--g5); background: linear-gradient(135deg, var(--g0), #fff); }
+.dlc-tabs { flex-wrap: nowrap; overflow-x: auto; margin-bottom: 12px; }
+.dlc-tabs .tab { white-space: nowrap; }
+.dlc-pane h4 { margin: 14px 0 6px; font-size: 13.5px; }
+.dlc-pane .tbl td, .dlc-pane .tbl th { vertical-align: top; }
+.dlc-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin: 10px 0; }
+.dlc-kpis > div { background: var(--g0); border: 1px solid var(--line2); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; }
+.dlc-kpis b { font-size: 18px; color: var(--g8); }
+.dlc-kpis small { color: var(--muted); font-size: 11.5px; }
+.dlc-bar { height: 10px; background: var(--line2); border-radius: 999px; overflow: hidden; }
+.dlc-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--g5), var(--g7)); }
+.dlc-answer { background: var(--blue-l); border-radius: 10px; padding: 10px 12px; }
+.dlc-answer.warn { background: var(--amber-l); }
+.dlc-answer p { margin: 0 0 4px; }
+.dai-reg.used { border-left-color: var(--blue); background: #f3f8fe; }
+.dlc-pre { white-space: pre-wrap; background: var(--g0); padding: 8px 10px; border-radius: 8px; }
+.dlc-matrix td, .dlc-matrix th { text-align: center; }
+.dlc-matrix td:first-child, .dlc-matrix th:first-child { text-align: left; }
+.fld.sm { min-width: 110px; }
+.fld.sm span { font-size: 11.5px; }
