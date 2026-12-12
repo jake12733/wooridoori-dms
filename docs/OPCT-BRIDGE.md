@@ -8,6 +8,8 @@ DMS는 서버 없는 정적 사이트라 데이터가 **이 브라우저**(local
 DMS(브라우저) ──내보내기──▶ _sync/kb/wooridoori-kb.json ──▶ OPCT · MCP 서버(읽기)
 DMS(브라우저) ◀─가져오기── _sync/inbox/*.json ◀────────── OPCT · MCP 쓰기 도구(초안 제안)
 DMS(브라우저) ──결과 보고─▶ _sync/outbox/<작업id>.json ──▶ OPCT(학습 루프: 승인/반려 사유)
+DMS(브라우저) ──명령────▶ _sync/requests/<요청id>.json ──▶ OPCT 감시 루틴 → 우리두리 사무장
+DMS(브라우저) ◀─상태──── _sync/responses/<요청id>.json ◀── OPCT (running · done · failed · need_input)
 ```
 
 ## 사용법
@@ -31,6 +33,8 @@ DMS(브라우저) ──결과 보고─▶ _sync/outbox/<작업id>.json ──�
 | `_sync/inbox/done/` | DMS | 처리한 작업 파일 보관 (원본은 inbox에서 삭제) |
 | `_sync/inbox/error/` | DMS | 형식 오류 파일 + `<파일명>.error.txt`(사유) |
 | `_sync/outbox/<작업id>.json` | DMS | 승인/반려 결과 |
+| `_sync/requests/<요청id>.json` | DMS | [🖥 OPCT로 실행]으로 보낸 한 줄 명령 (아래 스키마). DMS는 쓰기만 하고 지우지 않음 |
+| `_sync/responses/<요청id>.json` | OPCT | 요청 처리 상태. DMS가 동기화(60초)마다 읽음 |
 
 ## 작업 파일 스키마 v1
 ```json
@@ -75,11 +79,62 @@ DMS(브라우저) ──결과 보고─▶ _sync/outbox/<작업id>.json ──�
 - `decidedBy`는 **역할만**(ceo/admin/manager/staff) 기록하고 이름·이메일은 남기지 않습니다.
 - OPCT는 `rejectReason`을 다음 초안 작성 때 반영합니다(학습 루프).
 
+## DMS → OPCT 명령 (requests / responses)
+한 줄 문서 AI 입력창과 AI 채팅 입력창 옆 **[🖥 OPCT로 실행]** 버튼(폴더가 연결돼 있고 대표·관리자일 때만 보임)을 누르면 입력한 한 줄이 그대로 `_sync/requests/`에 요청 파일로 저장됩니다. 기존 [실행]·[전송] 버튼 동작은 바뀌지 않습니다.
+**OPCT가 꺼져 있으면 요청은 폴더에 대기했다가 OPCT가 켜지면 처리됩니다.**
+
+흐름:
+1. DMS → `_sync/requests/<id>.json` (status `queued`, 감사 로그 `OPCT_REQUEST`)
+2. OPCT 감시 루틴이 새 요청을 발견 → 우리두리 사무장이 처리 → `_sync/responses/<id>.json`에 `running` → `done`/`failed`/`need_input`
+3. 만든 초안은 지금처럼 `_sync/inbox/*.json`(작업 파일 v1)에 넣고 그 id를 `inboxIds`에 적음
+4. DMS 동기화(자동 60초 / [지금 동기화])가 responses를 먼저 읽어 **OPCT 요청 현황** 표를 갱신 → `done`이면 알림함에 "OPCT 완료: 요약" 1건(요청당 1번) → 같은 동기화에서 inbox를 가져와 **검토 필요**로 등록
+5. `need_input`이면 표에 질문과 [답하기]가 뜨고, 답은 `replyTo`가 붙은 **새 요청**으로 보냄
+
+### 요청 파일 (DMS가 씀)
+```json
+{
+  "v": 1,
+  "id": "dms-20261212-223015-a1b2",
+  "command": "강사 회의 안내 공문 존댓말로 다듬어 줘",
+  "docId": "doc_…",
+  "docTitle": "강사 회의 안내",
+  "from": "ceo",
+  "createdAt": "2026-12-12T13:30:15.000Z",
+  "status": "queued",
+  "content": "## 안내\n…(마스킹된 본문)",
+  "attachments": [{ "id": "doc_…", "title": "…", "kind": "doc", "folder": "수업·운영", "version": 1, "content": "…" }],
+  "replyTo": null,
+  "answers": [],
+  "source": "wooridoori-dms",
+  "responseFile": "_sync/responses/dms-20261212-223015-a1b2.json",
+  "inboxDir": "_sync/inbox"
+}
+```
+| 필드 | 설명 |
+|---|---|
+| `id` | `dms-YYYYMMDD-HHMMSS-랜덤4` (응답 파일 이름도 같은 id) |
+| `command` | 입력한 한 줄 그대로 (최대 2000자) |
+| `docId` / `docTitle` | 한 줄 문서 AI에서 [대상 문서]를 고르거나 `@[문서]`로 지정한 경우. 없으면 `null` |
+| `from` | **역할만** (`ceo` / `admin`). 이름·이메일은 넣지 않음 |
+| `content` / `attachments[]` | 지정 문서 본문. MCP 내보내기와 같은 규칙(최신 본문 · 주민번호·카드번호 마스킹 · 2만 자). **대표 전용 폴더 문서는 거부**(파일을 만들지 않음). 최대 3건 |
+| `replyTo` / `answers` | need_input 질문에 답할 때만: 원래 요청 id와 답 |
+
+### 응답 파일 (OPCT가 씀)
+```json
+{ "id": "dms-20261212-223015-a1b2", "status": "done", "summary": "강사 회의 안내 공문 초안 1건 작성",
+  "questions": [], "files": ["01-문서초안/20261212_공문_강사회의안내_v초안.md"],
+  "inboxIds": ["opct-20261212-2233-instructor-meeting"], "finishedAt": "2026-12-12T13:33:00Z" }
+```
+- `status`: `running`(처리 중) · `done`(완료) · `failed`(실패, summary에 사유) · `need_input`(questions에 질문)
+- 같은 파일을 덮어써서 상태를 바꾸면 됩니다. DMS는 내용이 바뀐 경우에만 표를 갱신하고, `done` 알림은 요청당 한 번만 냅니다.
+- 요청 목록(최근 50건)은 이 브라우저 localStorage `wd_opct_requests`에만 저장됩니다(DMS 본 데이터 `wd_db_v1`과 분리). 다른 기기에서 보낸 요청의 응답이 오면 "(다른 기기에서 보낸 요청)"으로 표시합니다.
+- OPCT 쪽은 결과를 **초안**으로만 만듭니다. 게시·발송·결제·계약·신고는 하지 않습니다.
+
 ## 보안·하네스
 - 폴더 연결·동기화는 **대표·관리자만** 할 수 있습니다. 직원 화면에는 카드가 보이지 않습니다.
 - 가져온 작업은 전부 **검토 필요** 초안입니다. 사람이 승인하기 전에는 문서함·원본에 아무것도 반영되지 않으며 원본을 덮어쓰지 않습니다.
 - DMS는 OPCT 초안에 **코드 검증**(합계·날짜·요일·필수 항목·개인정보)을 돌려 점수와 위험 항목을 붙입니다. AI 정성 검토 호출은 하지 않습니다(비용 0).
-- 감사 로그: 가져오기 `OPCT_SYNC_IMPORT`, 내보내기·연결·해제 `OPCT_SYNC_EXPORT`.
+- 감사 로그: 가져오기 `OPCT_SYNC_IMPORT`, 내보내기·연결·해제 `OPCT_SYNC_EXPORT`, 명령 요청 `OPCT_REQUEST`.
 - 연결 폴더에는 조합 내부 자료가 저장됩니다. 클라우드 공유 폴더·메신저에 올리지 마세요. `wooridoori-kb.json`은 마스킹되지만 이름·연락처 등은 문서 내용 그대로일 수 있습니다.
 - 마크다운 본문은 HTML로 바꾼 뒤 DMS의 `sanitizeHtml`을 통과합니다(스크립트·iframe·이미지 등 제거).
 - 블로그·인스타 **자동 게시는 하지 않습니다**. 게시·발송·결제·신고·계약은 언제나 사람이 직접 합니다.
@@ -90,7 +145,8 @@ DMS(브라우저) ──결과 보고─▶ _sync/outbox/<작업id>.json ──�
 `list_job_results`로 outbox 결과를 읽습니다. 자세히: [server/mcp/README.md](../server/mcp/README.md)
 
 ## 코드
-- `assets/js/core/opct-bridge.js` — `WD.opct` (connect · attach · syncNow · setAuto · importTask · validate · mdToHtml · renderCard)
+- `assets/js/core/opct-bridge.js` — `WD.opct` (connect · attach · syncNow · setAuto · importTask · validate · mdToHtml · renderCard · send · answer · requests · readResponses · renderReqTable)
+- [🖥 OPCT로 실행] 버튼은 opct-bridge.js가 `[data-dai-go]`(한 줄 문서 AI)와 `#ai-chat-send`(AI 채팅) 옆에 붙입니다(뷰 파일 수정 없음).
 - 화면: `assets/js/views/docai-learn.js` 자동화·연결 탭의 `[data-opct-slot]`
 - 폴더 핸들은 IndexedDB `wd_opct_bridge`, 설정은 localStorage `wd_opct_bridge_cfg`
 - 승인·반려 직후 outbox 기록을 위해 `WD.docai.applyJob/rejectJob`을 감싸 동기화를 한 번 더 실행합니다.
@@ -98,3 +154,6 @@ DMS(브라우저) ──결과 보고─▶ _sync/outbox/<작업id>.json ──�
 ## 테스트 (2026-12-12)
 브라우저 자동화에서는 폴더 선택 창(showDirectoryPicker)을 누를 수 없어, 같은 API를 쓰는 OPFS 디렉터리 핸들(`navigator.storage.getDirectory()`)을 `WD.opct.attach()`에 넣어 확인했습니다:
 연결 → 내보내기(kb·status) → inbox 6건(정상 4 + 깨진 JSON 1 + v2 스키마 1) → 검토 필요 3건 + SNS 초안 1건 + 오류 2건(error/로 이동, 사유 파일) → 신규 승인(DRAFT 등록) · 수정 승인(v1→v2) · 영수증 반려 → outbox 4건(APPLIED/REJECTED/QUEUED) → 같은 id 재투입 시 중복 무시. 실제 폴더 선택 창은 사람이 크롬에서 한 번 확인해야 합니다.
+
+### 명령 큐 테스트 (2026-12-12, v=20261212b)
+운영 데이터와 분리된 출처(example.com)에 DMS 스크립트를 올리고 OPFS 핸들로 확인: send(문서 지정) → requests 파일 생성(id 형식 · from=ceo · 주민번호 마스킹 · 이름·이메일 없음) → 대표 전용 문서 첨부 거부(파일 안 만듦) → responses에 done·need_input 수동 투입 → 동기화 1회로 상태 갱신 · 알림함 1건 · inbox 초안 1건 검토 필요 등록 → 재동기화 시 알림 중복 없음 → [답하기] → replyTo 새 요청 → running 반영. 화면: 두 입력창 옆 버튼 표시·클릭 시 요청 생성·입력 비움, 기존 [실행]은 실행 안 됨, 요청 현황 표 표시.
