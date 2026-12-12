@@ -189,5 +189,34 @@
       + `.print-doc th{background:${c(t.th.fill)};color:${c(t.th.color)};font-size:${t.th.size}pt;font-weight:${t.th.bold ? 700 : 400}}.print-doc td{color:${c(t.td.color)};font-size:${t.td.size}pt}.print-doc tr{page-break-inside:avoid}`;
   }
 
-  WD.style = { KINDS, DEFAULT, list, save, remove, setDefault, enabled, setEnabled, guessKind, learnFile, learnDoc, theme, forKb, css, _from: { fromDocx, fromXlsx, fromHwpx, fromHtml } };
+
+  /* ---------- AI 학습 센터 · 서식 학습 카드 ---------- */
+  function renderCard(el) {
+    if (!el) return;
+    const top = WD.sec && ((WD.sec.isAdmin && WD.sec.isAdmin()) || (WD.sec.isCEO && WD.sec.isCEO()));
+    if (!top) { el.innerHTML = ''; return; }
+    const esc = WD.esc || ((s) => String(s));
+    const chip = (hex, label) => '<span title="' + label + ' #' + esc(hex || '000000') + '" style="display:inline-block;width:14px;height:14px;border-radius:3px;border:1px solid #ccc;vertical-align:middle;background:#' + esc(hex || '000000') + '"></span>';
+    const sample = (t) => '<div class="print-doc" style="border:1px solid #e5e7eb;border-radius:6px;padding:8px 10px;margin-top:6px;background:#fff"><style>' + css(t).replace(/\.print-doc/g, '[data-sty-prev] .print-doc') + '</style><h1 style="margin:0 0 4px">견본 제목</h1><h2 style="margin:4px 0">1. 소제목</h2><p style="margin:2px 0">본문 문장입니다. 이 서식으로 새 문서를 만듭니다.</p><table><thead><tr><th>항목</th><th>내용</th></tr></thead><tbody><tr><td>일시</td><td>2027. 1. 5.(화) 14:00</td></tr></tbody></table></div>';
+    const draw = () => {
+      const cards = list(); const on = enabled();
+      el.innerHTML = '<h4 class="mt-s">서식 학습 (문서 모양 그대로 따라 만들기)</h4>'
+        + '<p class="tiny muted">기존 양식 파일(HWPX·DOCX·XLSX)이나 DMS 문서를 주면 글꼴·글자색·크기·표 머리 색·테두리·여백·고정 문구를 배워, 같은 종류 문서를 만들 때와 PDF·한글·워드·엑셀로 내보낼 때 그대로 적용합니다. HWP·PDF는 한글/워드에서 HWPX·DOCX로 저장한 뒤 올려 주세요.</p>'
+        + '<div class="row gap-s wrap"><label class="btn sm">양식 파일 올리기<input type="file" accept=".hwpx,.docx,.xlsx" data-sty-file hidden></label>'
+        + '<select class="input sm" data-sty-doc style="max-width:260px"><option value="">DMS 문서에서 배우기…</option>' + ((WD.db && WD.db.documents) || []).filter((d) => !d.deleted && (!WD.sec.canView || WD.sec.canView(d, WD.user && WD.user()))).slice(0, 200).map((d) => '<option value="' + esc(d.id) + '">' + esc(d.title) + '</option>').join('') + '</select>'
+        + '<label class="tiny"><input type="checkbox" data-sty-on ' + (on ? 'checked' : '') + '> 서식 카드 적용</label></div>'
+        + (cards.length ? '<table class="tbl mt-s"><thead><tr><th>종류</th><th>이름</th><th>색</th><th>글꼴</th><th>기본</th><th></th></tr></thead><tbody>' + cards.map((c) => { const t = c.theme || DEFAULT; return '<tr><td>' + esc(c.kind) + '</td><td>' + esc(c.name || '') + '</td><td>' + chip(t.title.color, '제목') + ' ' + chip(t.h2.color, '소제목') + ' ' + chip(t.body.color, '본문') + ' ' + chip(t.th.fill, '표 머리') + '</td><td class="tiny">' + esc(t.font.eastAsia || t.font.family) + '</td><td>' + (c.isDefault ? '✅' : '<button type="button" class="btn sm ghost" data-sty-def="' + esc(c.id) + '">기본으로</button>') + '</td><td><button type="button" class="btn sm ghost" data-sty-prev-btn="' + esc(c.id) + '">미리보기</button> <button type="button" class="btn sm ghost" data-sty-del="' + esc(c.id) + '">삭제</button></td></tr>'; }).join('') + '</tbody></table>' : '<p class="tiny muted mt-s">아직 배운 서식이 없습니다. 지금은 기본 서식으로 만듭니다.</p>')
+        + '<div data-sty-prev></div>';
+      const $ = (s) => el.querySelector(s);
+      $('[data-sty-file]').addEventListener('change', async (e) => { const f = e.target.files && e.target.files[0]; if (!f) return; try { const c = await learnFile(f, {}); WD.ui.toast('서식을 배웠어요: ' + c.kind + ' · ' + (c.name || f.name)); draw(); } catch (err) { WD.ui.toast(err.message, 'error'); } });
+      $('[data-sty-doc]').addEventListener('change', (e) => { const id = e.target.value; if (!id) return; try { const d = WD.db.documents.find((x) => x.id === id); const c = learnDoc(d, {}); WD.ui.toast('서식을 배웠어요: ' + c.kind + ' · ' + (c.name || '')); draw(); } catch (err) { WD.ui.toast(err.message, 'error'); } });
+      $('[data-sty-on]').addEventListener('change', (e) => { setEnabled(e.target.checked); draw(); });
+      el.querySelectorAll('[data-sty-def]').forEach((b) => b.addEventListener('click', () => { setDefault(b.dataset.styDef); draw(); }));
+      el.querySelectorAll('[data-sty-del]').forEach((b) => b.addEventListener('click', () => { remove(b.dataset.styDel); draw(); }));
+      el.querySelectorAll('[data-sty-prev-btn]').forEach((b) => b.addEventListener('click', () => { const c = list().find((x) => x.id === b.dataset.styPrevBtn); $('[data-sty-prev]').innerHTML = c ? sample(merge(DEFAULT, c.theme || {})) : ''; }));
+    };
+    draw();
+  }
+
+  WD.style = { KINDS, DEFAULT, list, save, remove, setDefault, enabled, setEnabled, guessKind, learnFile, learnDoc, theme, forKb, css, renderCard, _from: { fromDocx, fromXlsx, fromHwpx, fromHtml } };
 })();

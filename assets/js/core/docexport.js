@@ -126,6 +126,7 @@
     node.style.width = '718px'; node.style.background = '#fff'; node.style.boxSizing = 'border-box';
     const st = document.createElement('style');
     st.textContent = '.print-doc table{border-collapse:collapse;width:100%;margin:6px 0}.print-doc td,.print-doc th{border:1px solid #888;padding:4px 6px;font-size:12px}.print-doc th{background:#eef2f7}.print-doc tr{page-break-inside:avoid}';
+    try { if (WD.style && WD.style.enabled() && WD.style.list().length) st.textContent += WD.style.css(WD.style.theme(m)); } catch (e) { /* 기본 서식 유지 */ }
     node.prepend(st);
     const w = window.html2pdf().set({ margin: [10, 10, 14, 10], filename: 'x.pdf', image: { type: 'jpeg', quality: 0.95 }, html2canvas: { scale: 2, useCORS: true }, jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }, pagebreak: { mode: ['css', 'legacy'], avoid: ['tr', 'h1', 'h2', 'h3'] } }).from(node).toPdf();
     const pdf = await w.get('pdf');
