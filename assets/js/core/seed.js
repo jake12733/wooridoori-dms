@@ -102,6 +102,7 @@
   };
 
   WD.seedIfEmpty = async () => {
+    await WD.dbReady; // IndexedDB에서 DB를 메모리로 올린 뒤에만 판단 (빈 DB로 덮어쓰기 방지)
     WD.load();
     if (WD.db && WD.db.schemaVersion === SCHEMA_VERSION) { if (ensure(WD.db)) WD.save(); return false; }
     if (WD.db && WD.db.schemaVersion === 5) { WD.db = migrate5(WD.db); ensure(WD.db); WD.save(); return true; }

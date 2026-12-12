@@ -234,7 +234,7 @@
 
   const blogDrafts = {
     list() { try { return JSON.parse(localStorage.getItem(BLOG_KEY) || '[]'); } catch (e) { return []; } },
-    save(list) { localStorage.setItem(BLOG_KEY, JSON.stringify(list.slice(0, 60))); },
+    save(list) { for (const n of [60, 30, 10]) { try { localStorage.setItem(BLOG_KEY, JSON.stringify(list.slice(0, n))); return; } catch (e) { /* 공간 부족: 오래된 초안부터 줄여 재시도 */ } } WD.ui?.toast?.('블로그 초안 목록을 저장할 공간이 부족합니다. 오래된 초안을 지워 주세요.', 'error', 7000); },
     add(d) { const l = this.list(); const item = { id: WD.uid('bd'), createdAt: new Date().toISOString(), done: false, ...d }; l.unshift(item); this.save(l); return item; },
     update(id, patch) { const l = this.list(); const x = l.find((y) => y.id === id); if (x) Object.assign(x, patch); this.save(l); },
     remove(id) { this.save(this.list().filter((x) => x.id !== id)); },

@@ -331,6 +331,7 @@
   let timer = null;
   async function tick() {
     try {
+      if (WD.dbReady) await WD.dbReady;
       const u = WD.auth?.currentRaw?.(); if (!u || !WD.isTop(u) || !cfg().auto) return;
       const h = await loadHandle(); if (!h || (await permission(h, false)) !== 'granted') return;
       const r = await syncNow({ handle: h });
