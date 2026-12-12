@@ -175,7 +175,7 @@
 
     if (t.type === 'sns_draft') {
       if (!WD.sns?.blogDrafts) throw new Error('SNS 모듈이 없습니다.');
-      const item = WD.sns.blogDrafts.add({ keyword: t.title, title: t.title, html: d.sanitizeHtml(mdToHtml(t.content)), tags: Array.isArray(t.tags) ? t.tags.map(String).slice(0, 10) : [], plannedAt: '', source: 'opct', opctId: t.id });
+      const item = WD.sns.blogDrafts.add({ keyword: t.title, title: t.title, html: d.sanitizeHtml(mdToHtml(t.content)), tags: Array.isArray(t.tags) ? t.tags.map(String).slice(0, 10) : [], plannedAt: cleanAt(t.scheduledAt), source: 'opct', opctId: t.id, ...cleanSnsMedia(t) });
       WD.auditTx('OPCT_SYNC_IMPORT', { type: 'sns', id: item.id, name: t.title }, `OPCT SNS 초안 → 블로그 발행 대기 목록 (게시 안 함) · ${fileName}`);
       return { sns: true, draftId: item.id, outbox: { status: 'QUEUED', note: 'SNS 화면 블로그 발행 대기 목록에 저장됨 (게시는 사람이 직접)' } };
     }
@@ -427,7 +427,40 @@
     return { status: RESP_STATUS.includes(r.status) ? r.status : 'running', summary: String(r.summary || '').slice(0, 1000), questions: arr(r.questions, 10, 500), files: arr(r.files, 20), inboxIds: arr(r.inboxIds, 20, 120), finishedAt: r.finishedAt ? String(r.finishedAt).slice(0, 40) : null };
   }
   /** _sync/responses/*.json 읽기 → 요청 목록 상태 갱신. done 알림은 요청당 1번 */
+  /* SNS 부서 미디어 명세: 예약 시각 + 인스타 글 + 카드 문구 + 사진·영상 명세(WD.media 형식) */
+  function cleanAt(v) { const x = new Date(String(v || '')); return isNaN(x) ? '' : x.toISOString(); }
+  function cleanSnsMedia(t) {
+    const s = (v, n) => String(v == null ? '' : v).slice(0, n);
+    const ig = t.instagram && typeof t.instagram === 'object' ? t.instagram : {};
+    const m = t.media && typeof t.media === 'object' ? t.media : null;
+    const media = m ? {
+      photos: (Array.isArray(m.photos) ? m.photos : []).slice(0, 6).map((p) => ({ title: s(p && p.title, 80), prompt: s(p && (p.prompt || p), 1200) })).filter((p) => p.prompt),
+      video: m.video && typeof m.video === 'object' ? { title: s(m.video.title, 80), prompt: s(m.video.prompt, 1200), caption: s(m.video.caption, 200), scenes: (Array.isArray(m.video.scenes) ? m.video.scenes : []).slice(0, 8).map((x) => s(x, 120)), music: s(m.video.music, 80) } : null,
+    } : null;
+    const kinds = (Array.isArray(t.mediaKinds) ? t.mediaKinds : [t.mediaKind]).map(String).filter((k) => /^(reel|video|cards|photo)$/.test(k));
+    return {
+      channel: /^(instagram|blog|both)$/.test(t.channel) ? t.channel : 'both',
+      caption: s(ig.caption || t.caption, 2200),
+      hashtags: (Array.isArray(ig.hashtags || t.hashtags) ? (ig.hashtags || t.hashtags) : []).map((h) => s(h, 40)).slice(0, 30),
+      slides: (Array.isArray(ig.slides || t.slides) ? (ig.slides || t.slides) : []).map((h) => s(h, 200)).slice(0, 10),
+      media, mediaKinds: kinds,
+    };
+  }
+  /** 예약 시각이 된 SNS 초안 → 알림함 "지금 올릴 차례" (한 번만) */
+  function checkDueSns(u) {
+    if (!WD.sns?.blogDrafts || !u) return 0;
+    const now = Date.now(); let n = 0;
+    for (const x of WD.sns.blogDrafts.list()) {
+      if (x.done || x.dueNotified || !x.plannedAt || new Date(x.plannedAt).getTime() > now) continue;
+      WD.sns.blogDrafts.update(x.id, { dueNotified: new Date().toISOString() });
+      const what = (x.mediaKinds || []).map((k) => ({ reel: '릴스 영상', video: '영상', cards: '카드뉴스', photo: '사진' }[k])).filter(Boolean).join('·');
+      WD.tx(() => WD.notify(u.id, { title: '지금 올릴 차례: ' + String(x.title || '').slice(0, 60), body: (what ? what + ' · ' : '') + 'AI → SNS → 블로그 발행 대기에서 [영상/사진 만들기] 후 게시하세요 (대표 승인 후).', link: '#/ai', type: 'INFO' }));
+      n++;
+    }
+    return n;
+  }
   async function readResponses(sync, u) {
+    try { checkDueSns(u); } catch (e) { /* 알림 실패는 무시 */ }
     const dir = await dirAt(sync, 'responses');
     const res = { responses: 0, done: [], needInput: [] };
     const list = requests(); let changed = false;
