@@ -33,6 +33,7 @@ function doPost(e) {
       case 'list': return out_(list_());
       case 'delete': return out_(remove_(req));
       default:
+        if (String(req.action || '').indexOf('relay_acct_') === 0) return out_(acct_(req));
         if (String(req.action || '').indexOf('relay_') === 0) return out_(relay_(req));
         return out_({ ok: false, error: 'unknown action' });
     }
@@ -714,6 +715,179 @@ function sec_(req, now) {
       var e2 = rGet_('exec', bid); if (e2) e2.file.setTrashed(true);
       return { ok: true, deletedRows: del, execTrashed: !!e2 };
     }
+    default: return { ok: false, error: 'unknown action' };
+  }
+}
+
+
+/* ───────────── 회계 키트 자료 창구 · _server/AI-SECRETARY.md 8절 ─────────────
+ * 드라이브: 우리두리 DMS/우리두리 회계/받은자료/YYYY-MM/(메일/)  ·  우리두리 DMS/우리두리 회계/마감/YYYY-MM/
+ * relay_acct_collect · relay_acct_files · relay_acct_put · relay_acct_folder · relay_acct_setup (모두 relay 키)
+ * 파일 내용은 저장만 하고 로그·시트에 남기지 않음(수집 기록엔 메시지 id·보낸 도메인·파일 수만). */
+var ACCT_ROOT = '우리두리 회계', ACCT_IN = '받은자료', ACCT_OUT = '마감', ACCT_MAIL = '메일';
+var ACCT_LOG_TAB = '회계수집', ACCT_LOG_HEAD = ['메시지ID', '월', '저장시각', '받은날짜', '보낸곳', '파일수', '상태', '사유'];
+var ACCT_FILE_MAX = 10 * 1024 * 1024, ACCT_PAGE_MAX = 25 * 1024 * 1024, ACCT_TIME_MAX = 270000;
+var ACCT_Q = '(영수증 OR 세금계산서 OR 전자계산서 OR "카드 승인" OR 승인내역 OR 결제 OR receipt OR invoice)';
+var ACCT_SAVE_EXT = /\.(pdf|png|jpe?g|gif|webp|heic|tiff?|xlsx?|csv|xml|hwpx?|docx?|zip|txt|eml|html?)$/i;
+var ACCT_DANGER_EXT = /\.(exe|scr|js|vbs|bat|cmd|msi|jar|apk|lnk|iso|com|ps1)$/i;
+
+function acctMonth_(m) {
+  m = String(m || secFmt_(new Date(), 'yyyy-MM'));
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) throw new Error('month 형식 오류(YYYY-MM)');
+  return m;
+}
+function acctSub_(parent, name) { var it = parent.getFoldersByName(name); return it.hasNext() ? it.next() : parent.createFolder(name); }
+function acctRoot_() { return relayFolderCached_('acct_root', function () { return acctSub_(folder_(), ACCT_ROOT); }); }
+function acctInDir_(m, mail) { var d = acctSub_(acctSub_(acctRoot_(), ACCT_IN), m); return mail ? acctSub_(d, ACCT_MAIL) : d; }
+function acctOutDir_(m) { return acctSub_(acctSub_(acctRoot_(), ACCT_OUT), m); }
+function acctSafeName_(s) { return String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120) || 'file'; }
+
+function acctLogSheet_() {
+  var ss = secBook_(), sh = ss.getSheetByName(ACCT_LOG_TAB);
+  if (!sh) { sh = ss.insertSheet(ACCT_LOG_TAB); sh.getRange(1, 1, 1, ACCT_LOG_HEAD.length).setValues([ACCT_LOG_HEAD]).setFontWeight('bold').setBackground('#E2EFDA'); sh.setFrozenRows(1); }
+  return sh;
+}
+function acctSeen_(sh) {
+  var n = sh.getLastRow(), seen = {};
+  if (n >= 2) sh.getRange(2, 1, n - 1, 1).getValues().forEach(function (r) { seen[String(r[0])] = 1; });
+  return seen;
+}
+/** 피싱 의심: 카드번호·비밀번호 재입력 요구, 계정 정지 협박, 위험 첨부 */
+function acctPhish_(text, atts) {
+  var t = String(text || '');
+  if (/(카드\s*번호|카드정보|CVC|CVV|유효\s*기간)[^\n]{0,30}(재\s*입력|다시\s*입력|입력해|입력하여|입력\s*바랍|확인해\s*주|업데이트)/i.test(t)) return '카드정보 재입력 요구';
+  if (/(비밀번호|보안카드|OTP|인증서\s*암호)[^\n]{0,20}(입력|확인|변경)해/i.test(t)) return '비밀번호·보안정보 입력 요구';
+  if (/(계정|카드|결제)[^\n]{0,15}(정지|잠금|해지)[^\n]{0,30}(링크|클릭|접속)/.test(t)) return '정지 협박 링크';
+  for (var i = 0; i < (atts || []).length; i++) if (ACCT_DANGER_EXT.test(atts[i].getName() || '')) return '위험 첨부(' + atts[i].getName().split('.').pop() + ')';
+  return '';
+}
+function acctMentions_(text, m) {
+  var y = m.slice(0, 4), mo = Number(m.slice(5));
+  var re = new RegExp('(' + y + '\\s*[.\\-/년]\\s*0?' + mo + '(\\D|$))|((^|\\D)' + mo + '\\s*월)');
+  return re.test(String(text || ''));
+}
+
+/** Gmail 영수증 메일 → 받은자료/월/메일/. 해당 월 메일 저장, 다음 달 앞 7일 메일은 그 달을 언급할 때만. 메시지 id 전역 중복 방지 */
+function acctCollect_(m, started) {
+  m = acctMonth_(m); started = started || Date.now();
+  var P = PropertiesService.getScriptProperties(), run = Number(P.getProperty('ACCT_COLLECT_RUN') || 0);
+  if (run && Date.now() - run < 360000) return { ok: false, error: 'busy', month: m };
+  P.setProperty('ACCT_COLLECT_RUN', String(Date.now()));
+  try {
+    var y = Number(m.slice(0, 4)), mo = Number(m.slice(5)) - 1;
+    var start = new Date(y, mo, 1), end = new Date(y, mo + 1, 1), endPad = new Date(y, mo + 1, 8);
+    var q = ACCT_Q + ' after:' + secFmt_(new Date(y, mo, 0), 'yyyy/MM/dd') + ' before:' + secFmt_(endPad, 'yyyy/MM/dd') + ' -in:drafts -in:chats -in:spam -in:trash';
+    var sh = acctLogSheet_(), seen = acctSeen_(sh), dir = null, saved = 0, files = 0, skipped = [], rows = [], partial = false;
+    var withAtt = [], noAtt = [];
+    [q + ' has:attachment', q + ' -has:attachment'].forEach(function (qq, k) {
+      for (var off = 0; off < 300; off += 100) { var th = GmailApp.search(qq, off, 100); (k ? noAtt : withAtt).push.apply(k ? noAtt : withAtt, th); if (th.length < 100) break; }
+    });
+    var threads = withAtt.concat(noAtt), doneIds = {};
+    for (var ti = 0; ti < threads.length; ti++) {
+      if (Date.now() - started > ACCT_TIME_MAX) { partial = true; break; }
+      var msgs = threads[ti].getMessages();
+      for (var mi = 0; mi < msgs.length; mi++) {
+        var msg = msgs[mi], id = msg.getId();
+        if (seen[id] || doneIds[id]) continue; doneIds[id] = 1;
+        var d = msg.getDate(); if (d < start || d >= endPad) continue;
+        var subj = msg.getSubject() || '', body = msg.getPlainBody() || '', text = subj + '\n' + body;
+        if (!/(영수증|세금계산서|전자계산서|계산서|승인|결제|청구|receipt|invoice)/i.test(text)) continue;
+        if (d >= end && !acctMentions_(text, m)) continue;
+        var from = msg.getFrom(), dom = ((from.match(/@([\w.-]+)/) || [0, '알수없음'])[1]).toLowerCase();
+        var atts = msg.getAttachments({ includeInlineImages: false, includeAttachments: true });
+        var ph = acctPhish_(text, atts), when = secFmt_(d, 'yyyy-MM-dd HH:mm');
+        if (ph) { skipped.push({ id: id, reason: '피싱 의심: ' + ph }); rows.push([id, m, rNow_(), when, dom, 0, '건너뜀', '피싱 의심: ' + ph]); seen[id] = 1; continue; }
+        var keep = atts.filter(function (a) { return ACCT_SAVE_EXT.test(a.getName() || '') || /^(application\/pdf|image\/)/.test(a.getContentType() || ''); });
+        var prefix = secFmt_(d, 'yyyyMMdd') + '_' + acctSafeName_(dom.replace(/^(mail|email|noreply|no-reply|help|service)\./, '')).slice(0, 30) + '_' + id.slice(-8) + '_';
+        dir = dir || acctInDir_(m, true);
+        var n = 0;
+        keep.forEach(function (a, i) {
+          var nm = acctSafeName_(a.getName() || ('첨부' + (i + 1)));
+          dir.createFile(a.copyBlob().setName(prefix + nm)); n++;
+        });
+        if (!n) {
+          if (!/(\d[\d,]*\s*원|₩\s*\d|KRW|\$\s*\d|금액|합계|total)/i.test(text)) { rows.push([id, m, rNow_(), when, dom, 0, '건너뜀', '금액 없음']); seen[id] = 1; continue; }
+          var html = '<!doctype html><meta charset="utf-8"><title>' + acctEsc_(subj) + '</title>'
+            + '<p style="font:12px sans-serif;color:#555">받은 날짜: ' + when + ' · 보낸 곳: ' + acctEsc_(dom) + ' · 제목: ' + acctEsc_(subj) + '</p><hr>'
+            + (msg.getBody() || ('<pre>' + acctEsc_(body) + '</pre>'));
+          dir.createFile(Utilities.newBlob(html, 'text/html', prefix + '본문.html')); n = 1;
+        }
+        saved++; files += n; seen[id] = 1;
+        rows.push([id, m, rNow_(), when, dom, n, '저장', '']);
+      }
+    }
+    if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, ACCT_LOG_HEAD.length).setValues(rows);
+    return { ok: true, month: m, saved: saved, files: files, skipped: skipped.length, skippedItems: skipped.slice(0, 20), partial: partial, folder: dir ? dir.getUrl() : acctInDir_(m, true).getUrl() };
+  } finally { P.deleteProperty('ACCT_COLLECT_RUN'); }
+}
+function acctEsc_(s) { return String(s || '').replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+/** 받은자료/월 파일(하위 폴더 포함) → base64. cursor = 다음 시작 번호. 파일당 10MB, 한 응답 약 25MB */
+function acctFiles_(req) {
+  var m = acctMonth_(req.month), root = acctInDir_(m, false), list = [];
+  (function walk(f, p) {
+    var it = f.getFiles(); while (it.hasNext()) { var x = it.next(); if (!x.isTrashed()) list.push({ f: x, path: p + x.getName() }); }
+    var sub = f.getFolders(); while (sub.hasNext()) { var s = sub.next(); walk(s, p + s.getName() + '/'); }
+  })(root, '');
+  list.sort(function (a, b) { return a.path < b.path ? -1 : a.path > b.path ? 1 : 0; });
+  var i = Math.max(0, Number(req.cursor || 0)), out = [], bytes = 0, listOnly = !!req.listOnly;
+  for (; i < list.length; i++) {
+    var x = list[i].f, size = x.getSize(), mime = x.getMimeType();
+    var item = { path: list[i].path, name: x.getName(), id: x.getId(), mime: mime, size: size, updated: x.getLastUpdated().toISOString() };
+    if (!listOnly) {
+      if (/^application\/vnd\.google-apps\./.test(mime)) item.skipped = 'google-doc';
+      else if (size > ACCT_FILE_MAX) item.skipped = 'too-large';
+      else {
+        if (out.length && bytes + size > ACCT_PAGE_MAX) break;
+        item.b64 = Utilities.base64Encode(x.getBlob().getBytes()); bytes += size;
+      }
+    }
+    out.push(item);
+  }
+  return { ok: true, month: m, total: list.length, files: out, next: i < list.length ? i : null, bytes: bytes, folder: root.getUrl() };
+}
+
+/** 마감/월 폴더에 저장(같은 이름은 휴지통 후 새로) */
+function acctPut_(req) {
+  var m = acctMonth_(req.month), name = acctSafeName_(req.name);
+  if (!req.base64 && req.base64 !== '') throw new Error('base64 없음');
+  if (ACCT_DANGER_EXT.test(name)) throw new Error('저장할 수 없는 파일 형식');
+  var dir = acctOutDir_(m), it = dir.getFilesByName(name), replaced = 0;
+  while (it.hasNext()) { it.next().setTrashed(true); replaced++; }
+  var bytes = Utilities.base64Decode(String(req.base64));
+  var f = dir.createFile(Utilities.newBlob(bytes, String(req.mime || 'application/octet-stream'), name));
+  return { ok: true, month: m, name: name, id: f.getId(), url: f.getUrl(), size: bytes.length, replaced: replaced };
+}
+
+function acctFolder_(req) {
+  var m = acctMonth_(req.month), a = acctInDir_(m, false), mail = acctInDir_(m, true), b = acctOutDir_(m);
+  return { ok: true, month: m, inbox: { url: a.getUrl(), id: a.getId() }, mail: { url: mail.getUrl(), id: mail.getId() }, close: { url: b.getUrl(), id: b.getId() }, root: { url: acctRoot_().getUrl() } };
+}
+
+/** 매일 07:00 KST: 지난달 → 이번 달 순으로 영수증 메일 수집 */
+function acctCollectDaily() {
+  var t0 = Date.now(), now = new Date(), cur = secFmt_(now, 'yyyy-MM'), prev = secFmt_(new Date(now.getFullYear(), now.getMonth() - 1, 1), 'yyyy-MM');
+  var r1 = acctCollect_(prev, t0); Utilities.sleep(10);
+  var r2 = (Date.now() - t0 < ACCT_TIME_MAX) ? (function () { PropertiesService.getScriptProperties().deleteProperty('ACCT_COLLECT_RUN'); return acctCollect_(cur, t0); })() : { partial: true };
+  Logger.log('영수증 수집 ' + prev + ': ' + (r1.saved || 0) + '건, ' + cur + ': ' + (r2.saved || 0) + '건');
+}
+function acctSetup_() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'acctCollectDaily') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('acctCollectDaily').timeBased().atHour(7).nearMinute(0).everyDays(1).inTimezone('Asia/Seoul').create();
+  acctLogSheet_();
+  var f = acctFolder_({});
+  return { ok: true, trigger: 'acctCollectDaily 07:00 KST', root: f.root, month: f.month };
+}
+/** 편집기에서 1회 실행해도 됨 */
+function setupAcct() { Logger.log(JSON.stringify(acctSetup_())); }
+
+function acct_(req) {
+  switch (req.action) {
+    case 'relay_acct_collect': return acctCollect_(req.month);
+    case 'relay_acct_files': return acctFiles_(req);
+    case 'relay_acct_put': return acctPut_(req);
+    case 'relay_acct_folder': return acctFolder_(req);
+    case 'relay_acct_setup': return acctSetup_();
     default: return { ok: false, error: 'unknown action' };
   }
 }
