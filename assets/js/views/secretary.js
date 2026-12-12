@@ -45,6 +45,7 @@
       analysis: arr(b.analysis, 30, 600), risks: arr(b.risks, 20, 400),
       options: (Array.isArray(b.options) ? b.options : []).slice(0, 6).map((o) => ({ title: s(o.title, 120), pros: s(o.pros, 400), cons: s(o.cons, 400) })),
       recommended: s(b.recommended, 300), plan, outputs: arr(b.outputs, 20, 100), questions: arr(b.questions, 10, 400),
+      acct: b.acct && typeof b.acct === 'object' && !Array.isArray(b.acct) ? b.acct : null,
     };
   }
 
@@ -256,11 +257,11 @@
     items = (Array.isArray(items) ? items : []).map((c) => ({ id: s(c.id || c.rowId || c.threadId, 80), at: s(c.receivedAt || c.received || c.at || c['접수일시'], 40), channel: s(c.channel || c['경로'], 10), customer: s(c.customer || c['고객·기관'] || c.name, 60), type: s(c.type || c['유형'], 20), summary: s(c.summary || c['요약'], 200), status: s(c.status || c['상태'], 20), next: s(c.nextAt || c.nextDate || c.next || c['다음조치일'], 20) }));
     let bySt = C.byStatus || C.counts || {};
     if (!Object.keys(bySt).length && items.length) { bySt = {}; items.forEach((c) => { bySt[c.status || '접수'] = (bySt[c.status || '접수'] || 0) + 1; }); }
-    return { at: new Date().toISOString(), months, acc, bud, pending: N(L.pending ?? L.reviewPending ?? L['검토대기']), noReceipt: N(L.noReceipt ?? L.unproven ?? L.missingReceipt ?? L['미증빙']), recent: (L.recent || L.rows || []).slice(0, 8), consult: { bySt, items }, sns: r.sns || null, err: '' };
+    return { at: new Date().toISOString(), months, acc, bud, pending: N(L.pending ?? L.reviewPending ?? L['검토대기']), noReceipt: N(L.noReceipt ?? L.unproven ?? L.missingReceipt ?? L['미증빙']), recent: (Array.isArray(L.recent) ? L.recent : []).slice(-20), acct: r.acct || L.acct || null, consult: { bySt, items }, sns: r.sns || null, err: '' };
   }
   async function loadData(force) {
     if (!force) { try { const c = JSON.parse(localStorage.getItem(DATA_KEY) || 'null'); if (c && Date.now() - new Date(c.at).getTime() < 10 * 60000) return (dataCache = c); } catch (e) { /* noop */ } }
-    try { const r = await relay('relay_data', { parts: ['ledger', 'budget', 'consult', 'sns'], months: 6 }); dataCache = normData(r); try { localStorage.setItem(DATA_KEY, JSON.stringify(dataCache)); } catch (e) { /* noop */ } }
+    try { const r = await relay('relay_data', { parts: ['ledger', 'budget', 'consult', 'sns'], months: 12 }); dataCache = normData(r); try { localStorage.setItem(DATA_KEY, JSON.stringify(dataCache)); } catch (e) { /* noop */ } }
     catch (e) { let c = null; try { c = JSON.parse(localStorage.getItem(DATA_KEY) || 'null'); } catch (e2) { /* noop */ } dataCache = { ...(c || normData({})), err: e.message }; }
     return dataCache;
   }
@@ -312,7 +313,7 @@
     if (tab === 'office') return officeHTML(u);
     const d = await loadData(false);
     const note = d.err ? `<div class="alert alert-info mb-s">${I('info')}<span>${esc(d.err)}${d.months?.length || d.consult?.items?.length ? ' (마지막으로 받은 데이터를 보여 드려요)' : ''}</span></div>` : '';
-    if (tab === 'accounting') return note + accountingHTML(d) + `<p class="tiny muted mt-s">기준: ${esc(WD.fmtDT(d.at))} · <a href="#" data-sec-reload>새로 불러오기</a></p>`;
+    if (tab === 'accounting') return note + (WD.secAcct ? WD.secAcct.html(d, { briefs: list(), top: WD.isTop(u) }) : accountingHTML(d)) + `<p class="tiny muted mt-s">기준: ${esc(WD.fmtDT(d.at))} · <a href="#" data-sec-reload>새로 불러오기</a></p>`;
     if (tab === 'marketing') return marketingHTML(d);
     if (tab === 'consult') return note + consultHTML(d, u) + `<p class="tiny muted mt-s">기준: ${esc(WD.fmtDT(d.at))} · <a href="#" data-sec-reload>새로 불러오기</a></p>`;
     return '';
@@ -340,6 +341,7 @@
       const tabNow = curTab; const html = await dashHTML(curTab, u);
       if (tabNow !== curTab || !body.isConnected) return;
       body.innerHTML = html;
+      if (tabNow === 'accounting' && WD.secAcct) WD.secAcct.bind(body, { sendCmd, rerender });
     }
     bind(el, u);
   }
@@ -467,5 +469,5 @@
   /** 대시보드용 요약 */
   function pendingCount() { return list().filter((b) => !b.rejected && b.brief.plan.some((p) => p.gate !== 'auto' && !['done', 'rejected', 'running'].includes(stepState(b, p)))).length; }
 
-  WD.secretary = { ingest, list, get, pendingCount, cleanBrief, normData, needsCeo, canRun, execute, refreshStatus, _diff: diffSummary };
+  WD.secretary = { relay, sendCmd, ingest, list, get, pendingCount, cleanBrief, normData, needsCeo, canRun, execute, refreshStatus, _diff: diffSummary };
 })();
