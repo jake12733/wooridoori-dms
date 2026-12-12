@@ -93,9 +93,10 @@
 
   /* ---------------- 우체통 호출 ---------------- */
   const cloudOn = () => { try { return !!WD.opct?.cloudOn?.(); } catch (e) { return false; } };
+  const KEY_ACTIONS = ['rules_set', 'notify_settings_get', 'notify_settings_set', 'brief_decide', 'db_restore'];
   async function relay(action, body = {}) {
     if (!cloudOn()) throw new Error('24시간 서버(구글 시트 연결)가 연결되어 있지 않습니다. AI 학습 센터 → 자동화·연결에서 먼저 연결해 주세요.');
-    if (action === 'relay_exec' || action === 'relay_exec_cleanup') { const k = approveKey(); if (!k) throw new Error('승인 키를 먼저 넣어 주세요 (AI 비서 화면 오른쪽 위 [승인 키]).'); body = { ...body, approveKey: k }; }
+    if (action === 'relay_exec' || action === 'relay_exec_cleanup' || KEY_ACTIONS.includes(action)) { const k = approveKey(); if (KEY_ACTIONS.includes(action) && !body.approvedBy) { const cu = WD.auth?.current?.(); if (cu) body = { ...body, approvedBy: who(cu) }; } if (!k) throw new Error('승인 키를 먼저 넣어 주세요 (AI 비서 화면 오른쪽 위 [승인 키]).'); body = { ...body, approveKey: k }; }
     const r = await WD.fmtx.gsCall({ action, ...body });
     if (r && r.ok === false && r.error === 'approve-key') throw new Error('승인 키가 맞지 않습니다. [승인 키]에서 다시 넣어 주세요.');
     if (r && r.ok === false) throw new Error(r.error === 'unknown action' || /unknown|지원하지/.test(String(r.error)) ? '우체통이 아직 이 기능(' + action + ')을 지원하지 않습니다. 서버 업데이트 후 다시 시도해 주세요.' : String(r.error || '실패'));
@@ -161,11 +162,17 @@
       rerender(); throw e;
     }
     const nb = mergeResults(b.id, r);
+    decide(b.id, steps.map((st) => [st.n, 'approve', '']));
     // 결과가 바로 안 오면 실행 중으로 두고 상태 조회로 갱신
     WD.auditTx('SEC_EXEC', { type: 'secretary', id: b.id, name: b.brief.title }, `AI 비서 실행 승인 · ${steps.map((st) => st.n + '.' + (ACTION[st.action] || st.action)).join(', ')}`);
     await report(steps.map((st) => ({ v: 1, id: (b.id + '.s' + st.n).slice(0, 80), type: 'brief_step', briefId: b.id, n: st.n, action: st.action, title: st.title || '', status: 'APPROVED', result: nb?.steps?.[st.n]?.status || 'running', decidedBy: who(u).role, decidedAt: now, rejectReason: '', edits: editsByN[st.n] || null })));
     rerender();
     return nb;
+  }
+  /** 승인함 웹페이지(우체통 briefs/)와 상태 맞추기 — 실패해도 무시 */
+  function decide(briefId, list) {
+    if (!approveKey() || !cloudOn()) return;
+    (async () => { for (const [n, decision, reason] of list) { try { await relay('brief_decide', { briefId, n, decision, reason }); } catch (e) { if (/지원하지 않습니다/.test(e.message)) return; } } })();
   }
   async function refreshStatus(id) {
     try { const r = await relay('relay_exec_status', { briefId: id }); mergeResults(id, r); } catch (e) { /* 아직 미지원·오프라인 */ }
@@ -311,10 +318,12 @@
 
   async function dashHTML(tab, u) {
     if (tab === 'office') return officeHTML(u);
+    if ((tab === 'auto' || tab === 'insight') && WD.secExtra) return WD.secExtra.html(tab, u);
     const d = await loadData(false);
     const note = d.err ? `<div class="alert alert-info mb-s">${I('info')}<span>${esc(d.err)}${d.months?.length || d.consult?.items?.length ? ' (마지막으로 받은 데이터를 보여 드려요)' : ''}</span></div>` : '';
     if (tab === 'accounting') return note + (WD.secAcct ? WD.secAcct.html(d, { briefs: list(), top: WD.isTop(u) }) : accountingHTML(d)) + `<p class="tiny muted mt-s">기준: ${esc(WD.fmtDT(d.at))} · <a href="#" data-sec-reload>새로 불러오기</a></p>`;
     if (tab === 'marketing') return marketingHTML(d);
+    if ((tab === 'auto' || tab === 'insight') && WD.secExtra) return WD.secExtra.html(tab, u);
     if (tab === 'consult') return note + consultHTML(d, u) + `<p class="tiny muted mt-s">기준: ${esc(WD.fmtDT(d.at))} · <a href="#" data-sec-reload>새로 불러오기</a></p>`;
     return '';
   }
@@ -324,7 +333,7 @@
     const all = list();
     const pending = all.filter((b) => !b.rejected && b.brief.plan.some((p) => p.gate !== 'auto' && !['done', 'rejected'].includes(stepState(b, p))));
     const top = WD.isTop(u);
-    const tabs = [['board', `작업 보드${pending.length ? ` <em>${pending.length}</em>` : ''}`, 'flow'], ['accounting', '회계', 'chart'], ['office', '사무', 'doc'], ['marketing', '마케팅', 'megaphone'], ['consult', '상담', 'inbox']];
+    const tabs = [['board', `작업 보드${pending.length ? ` <em>${pending.length}</em>` : ''}`, 'flow'], ['accounting', '회계', 'chart'], ['office', '사무', 'doc'], ['marketing', '마케팅', 'megaphone'], ['consult', '상담', 'inbox'], ...(WD.secExtra ? [['insight', '인사이트', 'sparkles'], ['auto', '자동 승인·알림', 'lock']] : [])];
     el.innerHTML = `<div class="page">
       <div class="page-head"><div><small class="muted">회계 · 사무 · 마케팅 · 상담</small><h1>AI 비서</h1><p class="muted">한 줄로 시키면 AI가 관련 정보를 모아 분석하고, 한 장 브리핑으로 정리한 뒤 승인한 단계만 실행합니다. 발송·장부 확정·일정 등록은 승인해야만 실행되고, 이체·계약 서명은 사람이 직접 합니다.</p></div>${top ? `<div><button type="button" class="btn sm" data-sec-key>${I('lock', 'xs')} 승인 키 ${approveKey() ? '●●●●' : '<em class="t-warn">미설정</em>'}</button></div>` : ''}</div>
       <section class="card"><form class="sec-cmd" data-sec-form><input name="cmd" maxlength="2000" placeholder="${top ? '예) 이번 달 회계 정리하고 예산 넘은 항목 알려줘' : '명령은 대표·관리자만 보낼 수 있어요'}" ${top ? '' : 'disabled'} autocomplete="off"><button class="btn primary" ${top ? '' : 'disabled'}>${I('send', 'xs')} 시키기</button></form>
@@ -342,7 +351,9 @@
       if (tabNow !== curTab || !body.isConnected) return;
       body.innerHTML = html;
       if (tabNow === 'accounting' && WD.secAcct) WD.secAcct.bind(body, { sendCmd, rerender });
+      if (WD.secExtra) WD.secExtra.bind(tabNow, body, u, { sendCmd, rerender });
     }
+    if (WD.secExtra?.receiptFab && top) WD.secExtra.receiptFab(el);
     bind(el, u);
   }
 
@@ -403,6 +414,7 @@
     if (!(await WD.ui.confirm('사람이 직접 하는 단계를 완료로 표시할까요?', `${n}. ${step.title}\n${step.note || ''}`, { okText: '완료 표시' }))) return;
     const at = new Date().toISOString();
     patch(id, (x) => { x.steps[n] = { status: 'done', by: who(u), at, result: '사람이 직접 완료' }; });
+    decide(id, [[n, 'done', '']]);
     WD.auditTx('SEC_HUMAN', { type: 'secretary', id, name: step.title }, `AI 비서 사람 단계 완료 체크 · ${n}. ${step.title}`);
     report([{ v: 1, id: (id + '.s' + n).slice(0, 80), type: 'brief_step', briefId: id, n, action: 'human', title: step.title, status: 'HUMAN_DONE', decidedBy: who(u).role, decidedAt: at, rejectReason: '', edits: null }]);
     rerender();
@@ -412,6 +424,7 @@
     const why = await WD.ui.prompt('브리핑 반려', '반려 사유 (AI가 다음에 참고합니다)', { textarea: true }); if (why == null) return;
     const at = new Date().toISOString();
     patch(id, (x) => { x.rejected = true; x.rejectReason = why.slice(0, 500); x.brief.plan.forEach((p) => { if (!['done', 'running'].includes(x.steps[p.n]?.status || p.status)) x.steps[p.n] = { ...(x.steps[p.n] || {}), status: 'rejected', at }; }); });
+    decide(id, b.brief.plan.filter((p) => !['done', 'running'].includes(b.steps?.[p.n]?.status || p.status)).map((p) => [p.n, 'reject', why.slice(0, 300)]));
     WD.auditTx('SEC_REJECT', { type: 'secretary', id, name: b.brief.title }, `AI 비서 브리핑 반려 · ${why.slice(0, 80)}`);
     report([{ v: 1, id: id.slice(0, 80), type: 'brief', title: b.brief.title, status: 'REJECTED', decidedBy: who(u).role, decidedAt: at, rejectReason: why.slice(0, 500), edits: null }]);
     rerender();
@@ -469,5 +482,5 @@
   /** 대시보드용 요약 */
   function pendingCount() { return list().filter((b) => !b.rejected && b.brief.plan.some((p) => p.gate !== 'auto' && !['done', 'rejected', 'running'].includes(stepState(b, p)))).length; }
 
-  WD.secretary = { relay, sendCmd, ingest, list, get, pendingCount, cleanBrief, normData, needsCeo, canRun, execute, refreshStatus, _diff: diffSummary };
+  WD.secretary = { relay, decide, approveKey, who, sendCmd, ingest, list, get, pendingCount, cleanBrief, normData, needsCeo, canRun, execute, refreshStatus, _diff: diffSummary };
 })();
