@@ -20,6 +20,7 @@ var MAX_ROWS = 5000, MAX_COLS = 60, MAX_SHEETS = 20;
 function doGet(e) {
   if (e && e.parameter && e.parameter.page === 'approve') return v2ApprovePage_();
   if (e && e.parameter && e.parameter.page === 'insights') return v3InsightsPage_(e);
+  if (e && e.parameter && e.parameter.page === 'blog') return v4BlogPage_();
   return out_({ ok: true, service: 'wooridoori-dms-sheets', v: 1 });
 }
 
@@ -35,6 +36,7 @@ function doPost(e) {
       case 'list': return out_(list_());
       case 'delete': return out_(remove_(req));
       default:
+        if (v4Handles_(req.action)) return out_(v4_(req));
         if (v3Handles_(req.action)) return out_(v3_(req));
         if (v2Handles_(req.action)) return out_(v2_(req));
         if (req.action === 'relay_fetch_url') return out_(fetchUrl_(req));

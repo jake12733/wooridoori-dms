@@ -262,6 +262,8 @@ function sendDailyDigest(opt) {
     secRows_('거래내역').rows.forEach(function (r) { if (!(r[0] instanceof Date) || Utilities.formatDate(r[0], tz, 'yyyy-MM') !== mon) return; if (r[9] === '검토대기') pend++; if (r[9] !== '확정') return; if (r[1] === '수입') inc += Number(r[6]) || 0; else exp += Number(r[6]) || 0; });
     if (inc || exp || pend) sec.push(['이번 달 장부', ['수입 ' + inc.toLocaleString() + '원 · 지출 ' + exp.toLocaleString() + '원' + (pend ? ' · 검토대기 ' + pend + '건' : '')]]); } catch (e) { /* noop */ }
   // 인사이트
+  // 블로그
+  try { var bl = v4DigestLines_(); if (bl.length) sec.push(['네이버 블로그', bl]); } catch (e) { /* noop */ }
   var insD = { html: '', plain: '', ids: [] }; try { insD = v3DigestInsights_(); } catch (e) { /* noop */ }
   if (!sec.length && !insD.ids.length && !opt.force) return { sent: false, reason: 'empty' };
   var url = v2PageUrl_();
@@ -286,7 +288,7 @@ function v2ApprovePage_() {
     '.muted{color:#777;font-size:12px}.step{border-top:1px solid #eee;padding:10px 0}.b{display:inline-block;font-size:11px;border-radius:6px;padding:2px 6px;margin-right:4px}' +
     '.ap{background:#fff3d6;color:#8a5a00}.hu{background:#fde2e2;color:#a33}.au{background:#e3f1e7;color:#276738}.dn{background:#e3f1e7;color:#276738}' +
     'button{border:0;border-radius:8px;padding:9px 12px;font-size:14px;margin:6px 6px 0 0}.ok{background:#1F3864;color:#fff}.no{background:#eee}input,select{width:100%;padding:10px;margin:4px 0 10px;border:1px solid #ccc;border-radius:8px;font-size:15px;box-sizing:border-box}' +
-    'ul{padding-left:18px;margin:6px 0}</style></head><body><header>우리두리 승인함</header><div class="wrap" id="app">불러오는 중…</div><script>' +
+    'ul{padding-left:18px;margin:6px 0}</style></head><body><header>우리두리 승인함' + (typeof v4NavHTML_ === 'function' ? v4NavHTML_('approve') : '') + '</header><div class="wrap" id="app">불러오는 중…</div><script>' +
     'var K="wd_approve_cfg";function cfg(){try{return JSON.parse(localStorage.getItem(K)||"{}")}catch(e){return{}}}' +
     'function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;"}[c]})}' +
     'function login(){document.getElementById("app").innerHTML=\'<div class="card"><h3>처음 한 번만 입력</h3><p class="muted">승인 키는 이 휴대폰에만 저장됩니다.</p><label>승인 키</label><input id="k" type="password"><label>이름</label><input id="n"><label>역할</label><select id="r"><option>대표</option><option>관리자</option></select><button class="ok" onclick="save()">저장</button></div>\'}' +
