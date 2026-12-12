@@ -33,6 +33,7 @@ function doPost(e) {
       case 'list': return out_(list_());
       case 'delete': return out_(remove_(req));
       default:
+        if (req.action === 'relay_fetch_url') return out_(fetchUrl_(req));
         if (String(req.action || '').indexOf('relay_acct_') === 0) return out_(acct_(req));
         if (String(req.action || '').indexOf('relay_') === 0) return out_(relay_(req));
         return out_({ ok: false, error: 'unknown action' });
@@ -890,4 +891,306 @@ function acct_(req) {
     case 'relay_acct_setup': return acctSetup_();
     default: return { ok: false, error: 'unknown action' };
   }
+}
+
+
+/* ================================================================
+ * relay_fetch_url — 링크 분석 (키 필요, 결과 저장 안 함, 본문 로그 금지)
+ * 입력 {url, maxChars(기본 40000)} → {ok,url,finalUrl,status,kind,title,description,siteName,image,author,publishedAt,lang,text,truncated,headings,links,tables,needsLogin,note}
+ * ================================================================ */
+var FETCH_DAY = 500, FETCH_MAX_BYTES = 10 * 1024 * 1024, FETCH_MAX_HOPS = 5;
+var FETCH_UA_DESKTOP = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+var FETCH_UA_BOT = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
+
+function fetchUrl_(req) {
+  var url = String(req.url || '').trim();
+  if (/[^\x00-\x7F]/.test(url)) { try { url = encodeURI(decodeURI(url)); } catch (e) { url = encodeURI(url); } }
+  var maxChars = Math.min(Math.max(Number(req.maxChars) || 40000, 1000), 200000);
+  var bad = fetchCheckUrl_(url);
+  if (bad) return { ok: false, error: bad, url: url };
+  var props = PropertiesService.getScriptProperties();
+  var dk = 'FETCH_' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyyMMdd');
+  var used = Number(props.getProperty(dk) || 0);
+  if (used >= FETCH_DAY) return { ok: false, error: '오늘 링크 분석 한도(' + FETCH_DAY + '회)를 넘었습니다.', url: url };
+  props.setProperty(dk, String(used + 1));
+
+  var host = fetchHost_(url);
+  var social = /(^|\.)(threads\.(com|net)|instagram\.com|facebook\.com|fb\.com)$/.test(host);
+  var yt = fetchYtId_(url);
+  if (yt) return fetchYoutube_(url, yt, maxChars);
+
+  var r = fetchRaw_(url, social ? FETCH_UA_BOT : FETCH_UA_DESKTOP);
+  if (r.error) return { ok: false, error: r.error, url: url, finalUrl: r.finalUrl || url, status: r.status || 0 };
+  if (social && r.status >= 400) { var r2 = fetchRaw_(url, FETCH_UA_DESKTOP); if (!r2.error && r2.status < 400) r = r2; }
+  var ct = String(r.contentType || '').toLowerCase();
+  var base = { ok: r.status < 400, url: url, finalUrl: r.finalUrl, status: r.status };
+  if (r.tooBig) return fetchMerge_(base, { kind: 'other', note: '파일이 10MB를 넘어 읽지 않았습니다.' });
+
+  if (ct.indexOf('application/pdf') >= 0 || /\.pdf(\?|$)/i.test(r.finalUrl)) return fetchMerge_(base, fetchPdf_(r.blob, r.finalUrl, maxChars));
+  if (ct.indexOf('image/') === 0) return fetchMerge_(base, { kind: 'image', title: fetchFileName_(r.finalUrl), text: '', note: '이미지 링크입니다. 글자가 필요하면 DMS에 이미지로 올려 주세요.' });
+  var body = r.blob.getDataAsString(fetchCharset_(ct, r.blob));
+  if (ct.indexOf('json') >= 0) {
+    var pretty = body; try { pretty = JSON.stringify(JSON.parse(body), null, 1); } catch (e) { }
+    return fetchMerge_(base, fetchCut_({ kind: 'json', title: fetchFileName_(r.finalUrl), text: pretty }, maxChars));
+  }
+  if (ct.indexOf('html') < 0 && ct.indexOf('xml') < 0 && !/^\s*</.test(body)) {
+    if (ct.indexOf('text/') === 0 || !ct) return fetchMerge_(base, fetchCut_({ kind: 'text', title: fetchFileName_(r.finalUrl), text: body }, maxChars));
+    return fetchMerge_(base, { kind: 'other', title: fetchFileName_(r.finalUrl), text: '', note: '지원하지 않는 형식입니다: ' + ct });
+  }
+  var out = fetchHtml_(body.slice(0, 3000000), r.finalUrl, maxChars);
+  if (/(^|\.)threads\.(com|net)$/.test(host)) fetchThreads_(out, body);
+  else if (social) { out.needsLogin = true; out.note = '로그인이 필요한 SNS라 공개된 미리보기 글만 읽었습니다.'; }
+  else if (out.needsLogin && !out.note) out.note = '로그인 화면이거나 본문이 비어 있습니다. 내용을 복사해 붙여 넣거나 캡처 이미지로 올려 주세요.';
+  return fetchMerge_(base, out);
+}
+
+function fetchMerge_(a, b) { for (var k in b) a[k] = b[k]; return a; }
+
+function fetchCheckUrl_(url) {
+  if (!/^https?:\/\//i.test(url)) return 'http/https 링크만 분석할 수 있습니다.';
+  var h = fetchHost_(url);
+  if (!h) return '링크 주소를 읽을 수 없습니다.';
+  if (/^(localhost|.*\.local|.*\.internal|.*\.localhost|metadata\.google\.internal)$/.test(h)) return '내부 주소는 분석할 수 없습니다.';
+  if (/^\[?(::1|fc|fd|fe80)/i.test(h)) return '내부 주소는 분석할 수 없습니다.';
+  var m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) {
+    var a = +m[1], b = +m[2];
+    if (a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224) return '사설·내부 IP는 분석할 수 없습니다.';
+  }
+  return '';
+}
+function fetchHost_(url) { var m = String(url).match(/^https?:\/\/(?:[^@\/?#]*@)?(\[[^\]]+\]|[^:\/?#]+)/i); return m ? m[1].toLowerCase() : ''; }
+function fetchFileName_(u) { return decodeURIComponent((String(u).split(/[?#]/)[0].split('/').pop() || u)).slice(0, 200); }
+
+function fetchRaw_(url, ua) {
+  var cur = url, res = null;
+  for (var hop = 0; hop <= FETCH_MAX_HOPS; hop++) {
+    var bad = fetchCheckUrl_(cur);
+    if (bad) return { error: bad, finalUrl: cur };
+    try {
+      res = UrlFetchApp.fetch(cur, {
+        followRedirects: false, muteHttpExceptions: true, validateHttpsCertificates: true,
+        headers: { 'User-Agent': ua, 'Accept-Language': 'ko-KR,ko;q=0.9,en;q=0.7', 'Accept': 'text/html,application/xhtml+xml,application/pdf,application/json;q=0.9,*/*;q=0.8' }
+      });
+    } catch (e) { return { error: '링크를 열 수 없습니다: ' + String(e.message || e).slice(0, 160), finalUrl: cur }; }
+    var code = res.getResponseCode();
+    if (code >= 300 && code < 400) {
+      var hd = res.getHeaders(), loc = hd.Location || hd.location;
+      if (!loc) break;
+      cur = fetchAbs_(String(loc), cur);
+      continue;
+    }
+    var hdrs = res.getHeaders(), ct = hdrs['Content-Type'] || hdrs['content-type'] || '';
+    var blob = res.getBlob(), size = blob.getBytes().length;
+    return { status: code, finalUrl: cur, contentType: String(ct), blob: blob, tooBig: size > FETCH_MAX_BYTES };
+  }
+  return { error: '리다이렉트가 너무 많습니다.', finalUrl: cur };
+}
+
+function fetchCharset_(ct, blob) {
+  var m = String(ct).match(/charset=([\w-]+)/i);
+  if (m) return /euc-?kr|ks_c_5601|cp949/i.test(m[1]) ? 'EUC-KR' : m[1];
+  var head = blob.getDataAsString('ISO-8859-1').slice(0, 3000);
+  var m2 = head.match(/<meta[^>]+charset=["']?([\w-]+)/i);
+  if (m2 && /euc-?kr|ks_c_5601|cp949/i.test(m2[1])) return 'EUC-KR';
+  return 'UTF-8';
+}
+
+function fetchAbs_(href, base) {
+  href = String(href || '').trim();
+  if (/^https?:\/\//i.test(href)) return href;
+  if (/^\/\//.test(href)) return base.split(':')[0] + ':' + href;
+  var origin = (base.match(/^https?:\/\/[^\/?#]+/i) || [''])[0];
+  if (href.charAt(0) === '/') return origin + href;
+  var dir = base.split(/[?#]/)[0].replace(/[^\/]*$/, '');
+  return dir + href;
+}
+
+function fetchDecode_(s) {
+  return String(s || '').replace(/&#x([0-9a-f]+);/gi, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
+    .replace(/&#(\d+);/g, function (_, d) { return String.fromCharCode(+d); })
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&middot;/g, '·').replace(/&amp;/g, '&');
+}
+function fetchStrip_(s) { return fetchDecode_(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim(); }
+
+function fetchMeta_(html) {
+  var meta = {}, re = /<meta\s+([^>]+?)\/?>/gi, m;
+  while ((m = re.exec(html))) {
+    var attrs = {}, ar = /([\w:-]+)\s*=\s*("([^"]*)"|'([^']*)'|([^\s"'>]+))/g, a;
+    while ((a = ar.exec(m[1]))) attrs[a[1].toLowerCase()] = a[3] !== undefined ? a[3] : a[4] !== undefined ? a[4] : a[5];
+    var k = (attrs.property || attrs.name || attrs.itemprop || '').toLowerCase();
+    if (k && attrs.content !== undefined && meta[k] === undefined) meta[k] = fetchDecode_(attrs.content).trim();
+  }
+  return meta;
+}
+
+function fetchJsonLd_(html) {
+  var out = [], re = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi, m;
+  while ((m = re.exec(html))) {
+    try {
+      var j = JSON.parse(m[1].trim());
+      (Array.isArray(j) ? j : [j]).forEach(function (x) { if (x && x['@graph']) out = out.concat(x['@graph']); else if (x) out.push(x); });
+    } catch (e) { }
+  }
+  return out;
+}
+function fetchLdName_(v) { if (!v) return ''; if (Array.isArray(v)) return v.map(fetchLdName_).filter(String).join(', '); if (typeof v === 'object') return v.name || v.alternateName || ''; return String(v); }
+
+function fetchHtml_(html, finalUrl, maxChars) {
+  var meta = fetchMeta_(html), ld = fetchJsonLd_(html);
+  var art = ld.filter(function (x) { return x && (x.headline || x.articleBody || x.text || x.description); })[0] || {};
+  var titleTag = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1];
+  var lang = (html.match(/<html[^>]*\blang=["']?([\w-]+)/i) || [])[1] || '';
+
+  var clean = html.replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|svg|template|iframe|canvas|form|select|button)\b[\s\S]*?<\/\1>/gi, ' ');
+  // 표는 본문 정리 전에 뽑기
+  var tables = [], tre = /<table\b[\s\S]*?<\/table>/gi, tm;
+  while ((tm = tre.exec(clean)) && tables.length < 5) {
+    var rows = [], rre = /<tr\b[\s\S]*?<\/tr>/gi, rm;
+    while ((rm = rre.exec(tm[0])) && rows.length < 50) {
+      var cells = [], cre = /<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi, cm;
+      while ((cm = cre.exec(rm[0])) && cells.length < 20) cells.push(fetchStrip_(cm[1]).slice(0, 300));
+      if (cells.length) rows.push(cells);
+    }
+    if (rows.length >= 2) tables.push(rows);
+  }
+  var headings = [], hre = /<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>/gi, hm;
+  while ((hm = hre.exec(clean)) && headings.length < 40) { var ht = fetchStrip_(hm[2]); if (ht) headings.push({ level: +hm[1], text: ht.slice(0, 200) }); }
+  var links = [], seen = {}, lre = /<a\b[^>]*href=["']([^"'#][^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi, lm;
+  while ((lm = lre.exec(clean)) && links.length < 30) {
+    if (/^(javascript|mailto|tel):/i.test(lm[1])) continue;
+    var href = fetchAbs_(fetchDecode_(lm[1]), finalUrl), lt = fetchStrip_(lm[2]);
+    if (!lt || lt.length < 2 || seen[href]) continue;
+    seen[href] = 1; links.push({ text: lt.slice(0, 120), url: href });
+  }
+  var main = clean.replace(/<(nav|footer|header|aside)\b[\s\S]*?<\/\1>/gi, ' ');
+  var pick = (main.match(/<article\b[\s\S]*?<\/article>/i) || [])[0] || (main.match(/<main\b[\s\S]*?<\/main>/i) || [])[0] || '';
+  var bodyHtml = (pick && fetchStrip_(pick).length > 400) ? pick : ((main.match(/<body\b[\s\S]*<\/body>/i) || [main])[0]);
+  var text = bodyHtml
+    .replace(/<li\b[^>]*>/gi, '\n- ')
+    .replace(/<(br|hr)\b[^>]*>/gi, '\n')
+    .replace(/<\/?(p|div|section|article|main|h[1-6]|tr|table|ul|ol|blockquote|pre|figure|figcaption|dd|dt|dl)\b[^>]*>/gi, '\n')
+    .replace(/<\/t[hd]>/gi, ' | ')
+    .replace(/<[^>]+>/g, ' ');
+  text = fetchDecode_(text).split('\n').map(function (l) { return l.replace(/[ \t\u00a0]+/g, ' ').trim(); })
+    .filter(function (l, i, arr) { return l && !(l === arr[i - 1]); }).join('\n').replace(/\n{3,}/g, '\n\n');
+  if (art.articleBody && String(art.articleBody).length > text.length * 0.6) text = String(art.articleBody);
+
+  var title = meta['og:title'] || meta['twitter:title'] || art.headline || fetchStrip_(titleTag || '') || '';
+  var out = {
+    kind: 'html', title: title.slice(0, 300),
+    description: (meta['og:description'] || meta.description || meta['twitter:description'] || art.description || '').slice(0, 2000),
+    siteName: meta['og:site_name'] || meta['application-name'] || fetchHost_(finalUrl),
+    image: meta['og:image'] || meta['twitter:image'] || '',
+    author: meta.author || meta['article:author'] || fetchLdName_(art.author) || '',
+    publishedAt: meta['article:published_time'] || art.datePublished || meta.date || '',
+    lang: lang, headings: headings, links: links, tables: tables, needsLogin: false, note: ''
+  };
+  fetchCut_(fetchMerge_(out, { text: text }), maxChars);
+  var loginWall = /(로그인|log\s?in|sign\s?in)/i.test(title) && text.length < 1500;
+  if (loginWall || (text.length < 200 && !out.description)) out.needsLogin = true;
+  return out;
+}
+
+function fetchCut_(o, maxChars) {
+  var t = String(o.text || '');
+  o.truncated = t.length > maxChars;
+  o.text = o.truncated ? t.slice(0, maxChars) : t;
+  return o;
+}
+
+function fetchJsonStr_(s) { try { return JSON.parse('"' + s + '"'); } catch (e) { return s; } }
+
+/** Threads 공개 게시물: og:description / JSON-LD / 내장 JSON의 caption.text */
+function fetchThreads_(out, html) {
+  var posts = [], re = /"caption":\{[^{}]*?"text":"((?:[^"\\]|\\.)*)"/g, m;
+  while ((m = re.exec(html)) && posts.length < 10) { var t = fetchJsonStr_(m[1]); if (t && posts.indexOf(t) < 0) posts.push(t); }
+  var main = posts[0] || out.description || '';
+  var who = (out.title || '').replace(/\s*\|\s*Threads.*$/i, '');
+  out.kind = 'html';
+  out.siteName = 'Threads';
+  if (main) out.text = main + (posts.length > 1 ? '\n\n[같은 페이지의 다른 글(참고, 이어지는 글이 아닐 수 있음)]\n' + posts.slice(1, 4).join('\n\n') : '');
+  out.author = out.author || who.replace(/^.*?\(@?/, '@').replace(/\).*$/, '');
+  out.needsLogin = true;
+  out.note = 'Threads 공개 글만 읽었습니다. 조회수·좋아요·인사이트 수치는 로그인이 필요하니 인사이트 화면을 캡처 이미지로 올려 주세요.';
+  out.links = (out.links || []).filter(function (l) { return !/threads\.(com|net)\/(login|legal|about)/.test(l.url); }).slice(0, 10);
+  out.headings = [];
+}
+
+/** PDF → 구글 문서 변환(Drive REST, 기존 drive 권한) → 텍스트 → 임시 파일 삭제 */
+function fetchPdf_(blob, finalUrl, maxChars) {
+  var o = { kind: 'pdf', title: fetchFileName_(finalUrl), text: '', needsLogin: false, note: '' };
+  var tmpId = null;
+  try {
+    var token = ScriptApp.getOAuthToken(), boundary = 'wdfetch' + Date.now();
+    var meta = JSON.stringify({ name: '_tmp_linkpdf_' + Date.now(), mimeType: 'application/vnd.google-apps.document' });
+    var pre = '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + meta + '\r\n--' + boundary + '\r\nContent-Type: application/pdf\r\n\r\n';
+    var post = '\r\n--' + boundary + '--';
+    var payload = Utilities.newBlob(pre).getBytes().concat(blob.getBytes()).concat(Utilities.newBlob(post).getBytes());
+    var up = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&ocrLanguage=ko&fields=id', {
+      method: 'post', contentType: 'multipart/related; boundary=' + boundary, payload: payload,
+      headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true
+    });
+    if (up.getResponseCode() >= 300) throw new Error('변환 업로드 실패 HTTP ' + up.getResponseCode());
+    tmpId = JSON.parse(up.getContentText()).id;
+    var ex = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + tmpId + '/export?mimeType=text/plain', { headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true });
+    if (ex.getResponseCode() >= 300) throw new Error('텍스트 내보내기 실패 HTTP ' + ex.getResponseCode());
+    var text = ex.getContentText('UTF-8').replace(/\uFEFF/g, '').replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
+    var first = text.split('\n').filter(function (l) { return l.trim().length > 3; })[0];
+    if (first && first.length < 120) o.title = first.trim();
+    o.text = text;
+    if (!text) o.note = 'PDF에서 글자를 찾지 못했습니다(스캔 이미지일 수 있음).';
+  } catch (e) {
+    o.note = 'PDF 글자 추출 실패: ' + String(e.message || e).slice(0, 160);
+  } finally {
+    if (tmpId) try { DriveApp.getFileById(tmpId).setTrashed(true); } catch (e2) { }
+  }
+  return fetchCut_(o, maxChars);
+}
+
+function fetchYtId_(url) {
+  var m = String(url).match(/(?:youtube\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/i);
+  return m ? m[1] : '';
+}
+
+/** YouTube: oEmbed + 시청 페이지의 자막 트랙(ko 우선) */
+function fetchYoutube_(url, id, maxChars) {
+  var o = { ok: true, url: url, finalUrl: 'https://www.youtube.com/watch?v=' + id, status: 200, kind: 'youtube', title: '', description: '', siteName: 'YouTube', image: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg', author: '', publishedAt: '', lang: '', text: '', headings: [], links: [], tables: [], needsLogin: false, note: '' };
+  try {
+    var oe = UrlFetchApp.fetch('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent(o.finalUrl), { muteHttpExceptions: true });
+    if (oe.getResponseCode() === 200) { var j = JSON.parse(oe.getContentText()); o.title = j.title || ''; o.author = j.author_name || ''; }
+  } catch (e) { }
+  var notes = [];
+  try {
+    var pg = UrlFetchApp.fetch(o.finalUrl + '&hl=ko', { muteHttpExceptions: true, headers: { 'User-Agent': FETCH_UA_DESKTOP, 'Accept-Language': 'ko-KR,ko;q=0.9' } }).getContentText();
+    var sd = pg.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/);
+    if (sd) o.description = fetchJsonStr_(sd[1]).slice(0, 5000);
+    var pd = pg.match(/"publishDate":"([^"]+)"/) || pg.match(/itemprop="datePublished" content="([^"]+)"/);
+    if (pd) o.publishedAt = pd[1];
+    if (!o.title) { var tt = pg.match(/<meta name="title" content="([^"]*)"/); if (tt) o.title = fetchDecode_(tt[1]); }
+    var ctm = pg.match(/"captionTracks":(\[.*?\])/);
+    if (ctm) {
+      var tracks = JSON.parse(ctm[1]);
+      var pick = tracks.filter(function (t) { return /^ko/.test(t.languageCode) && t.kind !== 'asr'; })[0] ||
+        tracks.filter(function (t) { return /^ko/.test(t.languageCode); })[0] || tracks[0];
+      if (pick && pick.baseUrl) {
+        o.lang = pick.languageCode || '';
+        var cap = UrlFetchApp.fetch(fetchDecode_(pick.baseUrl.replace(/\\u0026/g, '&')) + '&fmt=json3', { muteHttpExceptions: true, headers: { 'User-Agent': FETCH_UA_DESKTOP } });
+        var txt = '';
+        if (cap.getResponseCode() === 200 && cap.getContentText()) {
+          try {
+            var ev = JSON.parse(cap.getContentText()).events || [];
+            txt = ev.map(function (e) { return (e.segs || []).map(function (s) { return s.utf8 || ''; }).join(''); }).join(' ').replace(/\s+/g, ' ').trim();
+          } catch (e3) { }
+        }
+        if (txt) { o.text = txt; notes.push('자막(' + (pick.kind === 'asr' ? '자동 생성 ' : '') + (pick.languageCode || '') + ')을 읽었습니다.'); }
+        else notes.push('자막 트랙은 있지만 내려받지 못했습니다(유튜브 차단). 설명란으로 대신합니다.');
+      }
+    } else if (!/ytInitialPlayerResponse/.test(pg) || /not a bot|봇이 아님|consent\.youtube/i.test(pg)) notes.push('유튜브가 구글 서버의 접근을 막아 제목·채널만 읽었습니다. 자막이 필요하면 클라우드 서버(학습연구소)나 자막 파일로 처리해 주세요.');
+    else notes.push('공개 자막이 없어 설명란만 읽었습니다.');
+  } catch (e) { notes.push('유튜브 페이지를 읽지 못했습니다: ' + String(e.message || e).slice(0, 120)); }
+  if (!o.text) o.text = o.description;
+  o.note = notes.join(' ');
+  return fetchCut_(o, maxChars);
 }
