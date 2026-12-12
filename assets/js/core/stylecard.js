@@ -62,27 +62,70 @@
     const doc = await zip.file('word/document.xml')?.async('string') || '';
     const styles = await zip.file('word/styles.xml')?.async('string') || '';
     const card = {};
-    const rFonts = styles.match(/<w:rPrDefault>[\s\S]*?<w:rFonts[^>]*>/) || doc.match(/<w:rFonts[^>]*>/);
-    if (rFonts) card.font = { family: attr(rFonts[0], 'w:ascii') || attr(rFonts[0], 'w:hAnsi'), eastAsia: attr(rFonts[0], 'w:eastAsia') };
-    const defSz = (styles.match(/<w:rPrDefault>[\s\S]*?<w:sz w:val="(\d+)"/) || [])[1];
+    const tag = (x, t) => (String(x || '').match(new RegExp('<w:' + t + '(?:\\s[^>]*)?\\/?>')) || [''])[0];
+    /* rPr 조각 → {size,bold,color,family,eastAsia} (없는 값은 생략) */
+    const rp = (x) => {
+      const o = {}; x = String(x || '');
+      const sz = attr(tag(x, 'sz'), 'w:val'); if (sz) o.size = +sz / 2;
+      const b = tag(x, 'b'); if (b) o.bold = !/w:val="(0|false|off)"/.test(b);
+      const col = hex(attr(tag(x, 'color'), 'w:val')); if (col) o.color = col;
+      const f = tag(x, 'rFonts'); if (f) { const fam = attr(f, 'w:ascii') || attr(f, 'w:hAnsi'); const ea = attr(f, 'w:eastAsia'); if (fam) o.family = fam; if (ea) o.eastAsia = ea; }
+      return o;
+    };
+    const rPrOf = (x) => (String(x || '').match(/<w:rPr>([\s\S]*?)<\/w:rPr>/) || [])[1] || '';
+    const def = rp(rPrOf((styles.match(/<w:rPrDefault>[\s\S]*?<\/w:rPrDefault>/) || [''])[0]));
+    /* 스타일 표(basedOn 상속) */
+    const st = {}; let defPStyle = '';
+    (styles.match(/<w:style [\s\S]*?<\/w:style>/g) || []).forEach((s) => {
+      const head = (s.match(/<w:style [^>]*>/) || [''])[0]; const id = attr(head, 'w:styleId');
+      st[id] = { r: rp(rPrOf(s)), based: attr(tag(s, 'basedOn'), 'w:val'), name: attr(tag(s, 'name'), 'w:val') };
+      if (attr(head, 'w:type') === 'paragraph' && /w:default="1"/.test(head)) defPStyle = id;
+    });
+    const styleR = (id, d) => { const s = st[id]; if (!s || (d || 0) > 8) return {}; return { ...styleR(s.based, (d || 0) + 1), ...s.r }; };
+    /* 단락 분석: 단락 스타일 → run 스타일 → run 직접 서식 순서로 덮어씀 */
+    const para = (p) => {
+      const pPr = (p.match(/<w:pPr>[\s\S]*?<\/w:pPr>/) || [''])[0];
+      const ps = attr(tag(pPr, 'pStyle'), 'w:val') || defPStyle;
+      const base = { ...def, ...styleR(ps) };
+      const runs = (p.match(/<w:r[ >][\s\S]*?<\/w:r>/g) || []).map((r) => {
+        const rPr = rPrOf(r); const o = { ...base, ...styleR(attr(tag(rPr, 'rStyle'), 'w:val')), ...rp(rPr) };
+        o.len = (r.match(/<w:t(?:\s[^>]*)?>[^<]*<\/w:t>/g) || []).join('').replace(/<[^>]+>/g, '').length; return o;
+      }).filter((r) => r.len > 0);
+      const main = runs.slice().sort((a, b) => b.len - a.len)[0] || base;
+      const ln = attr((pPr.match(/<w:spacing[^>]*>/) || [''])[0], 'w:line');
+      return { ps, name: (st[ps] || {}).name || '', runs, main, len: runs.reduce((s, r) => s + r.len, 0), align: attr(tag(pPr, 'jc'), 'w:val'), line: ln ? Math.round((+ln / 240) * 100) / 100 : 0, text: (p.match(/<w:t(?:\s[^>]*)?>[^<]*<\/w:t>/g) || []).map((t) => t.replace(/<[^>]+>/g, '')).join('') };
+    };
+    const out = (r) => ({ size: r.size || 11, bold: !!r.bold, color: r.color || '000000' });
+    /* 같은 모양(크기·굵기·색) 중 글자 수가 가장 많은 것 */
+    const dominant = (runs) => { const m = {}; runs.forEach((r) => { const k = [r.size || 11, !!r.bold, r.color || '000000'].join('|'); m[k] = m[k] || { r, n: 0 }; m[k].n += r.len; }); const best = Object.values(m).sort((a, b) => b.n - a.n)[0]; return best ? best.r : null; };
     const pgMar = doc.match(/<w:pgMar[^>]*>/);
     if (pgMar) { const tw = (n) => Math.round((+attr(pgMar[0], n) || 0) / 56.7); card.page = { size: 'A4', marginMm: { top: tw('w:top'), right: tw('w:right'), bottom: tw('w:bottom'), left: tw('w:left') } }; }
-    const run = (p) => { const r = p.match(/<w:rPr>([\s\S]*?)<\/w:rPr>/); const x = r ? r[1] : ''; return { size: +((x.match(/<w:sz w:val="(\d+)"/) || [])[1] || defSz || 22) / 2, bold: /<w:b\/>|<w:b w:val="(1|true)"/.test(x), color: hex((x.match(/<w:color w:val="([0-9A-Fa-f]{6})"/) || [])[1]) || '000000' }; };
     const bodyXml = doc.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, '');
-    const paras = (bodyXml.match(/<w:p[ >][\s\S]*?<\/w:p>/g) || []).filter((p) => /<w:t[ >]/.test(p));
-    if (paras[0]) { card.title = run(paras[0]); card.title.align = (paras[0].match(/<w:jc w:val="(\w+)"/) || [])[1] === 'center' ? 'center' : 'left'; }
-    const h2 = paras.slice(1).find((p) => run(p).bold); if (h2) card.h2 = run(h2);
-    const body = paras.slice(1).find((p) => !run(p).bold); if (body) { card.body = run(body); const ln = (body.match(/<w:spacing[^>]*w:line="(\d+)"/) || [])[1]; if (ln) card.body.lineSpacing = Math.round((+ln / 240) * 100) / 100; }
+    const paras = (bodyXml.match(/<w:p[ >][\s\S]*?<\/w:p>/g) || []).map(para).filter((p) => p.len > 0);
+    /* 제목: Title/Heading1/제목 스타일 → 앞 3단락 중 가장 큰 글자 → 첫 단락 */
+    let ti = paras.findIndex((p) => /^(title|heading 1|제목\s*1?)$/i.test(p.name) || /^(Title|Heading1)$/i.test(p.ps));
+    if (ti < 0 && paras.length) { ti = 0; paras.slice(0, 3).forEach((p, i) => { if ((p.main.size || 0) > (paras[ti].main.size || 0)) ti = i; }); }
+    const tp = paras[ti];
+    if (tp) { card.title = out(tp.main); card.title.align = tp.align === 'center' ? 'center' : 'left'; }
+    const rest = paras.filter((p, i) => i !== ti);
+    const h2 = rest.find((p) => /heading 2|제목\s*2/i.test(p.name)) || rest.find((p) => p.main.bold && p.len <= 60); if (h2) card.h2 = out(h2.main);
+    const bodyRuns = [].concat(...rest.filter((p) => !p.main.bold).map((p) => p.runs.filter((r) => !r.bold)));
+    const bd = dominant(bodyRuns);
+    if (bd) { card.body = out(bd); const lp = rest.find((p) => p.line && p.runs.includes(bd)); if (lp) card.body.lineSpacing = lp.line; }
+    /* 글꼴: 기본값 → 본문에서 가장 많이 쓰인 run 글꼴 */
+    const fRun = bodyRuns.filter((r) => r.family || r.eastAsia).sort((a, b) => b.len - a.len)[0] || def;
+    if (fRun.family || fRun.eastAsia) card.font = { family: fRun.family || fRun.eastAsia, eastAsia: fRun.eastAsia || fRun.family };
     const tbl = (doc.match(/<w:tbl>[\s\S]*?<\/w:tbl>/) || [])[0];
     if (tbl) {
       const rows = tbl.match(/<w:tr[ >][\s\S]*?<\/w:tr>/g) || [];
-      const fill = (x) => hex((String(x).match(/<w:shd [^>]*w:fill="([0-9A-Fa-f]{6})"/) || [])[1]);
-      if (rows[0]) card.th = { ...run(rows[0]), fill: fill(rows[0]) };
-      if (rows[1]) card.td = run(rows[1]);
+      const rowRuns = (row) => [].concat(...(row.match(/<w:p[ >][\s\S]*?<\/w:p>/g) || []).map((p) => para(p).runs));
+      const fill = (x) => { const f = (String(x).match(/<w:shd [^>]*w:fill="([0-9A-Fa-f]{6})"/) || [])[1]; return hex(f); };
+      if (rows[0]) { const r = dominant(rowRuns(rows[0])); card.th = { ...out(r || {}), fill: fill(rows[0]) }; }
+      if (rows[1]) { const r = dominant(rowRuns(rows[1])); if (r) card.td = out(r); }
       const bc = (tbl.match(/<w:(top|insideH)[^>]*w:color="([0-9A-Fa-f]{6})"/) || [])[2];
       card.table = { border: hex(bc) };
     }
-    card.fixed = fixedLines(paras.map((p) => (p.match(/<w:t[^>]*>([^<]*)<\/w:t>/g) || []).map((t) => t.replace(/<[^>]+>/g, '')).join('')));
+    card.fixed = fixedLines(paras.map((p) => p.text));
     return card;
   }
 
@@ -115,7 +158,7 @@
     const bfill = {}; (head.match(/<hh:borderFill [\s\S]*?<\/hh:borderFill>/g) || []).forEach((b) => { bfill[attr(b, 'id')] = { fill: hex(attr((b.match(/<hc:winBrush [^>]*>/) || [''])[0], 'faceColor')), border: hex(attr((b.match(/<hh:topBorder [^>]*>/) || [''])[0], 'color')) }; });
     const fontFace = attr((head.match(/<hh:fontface lang="HANGUL"[\s\S]*?<hh:font [^>]*>/) || [''])[0].match(/<hh:font [^>]*>/)?.[0] || '', 'face');
     const noTbl = sec.replace(/<hp:tbl[\s\S]*?<\/hp:tbl>/g, '');
-    const runs = (noTbl.match(/<hp:run charPrIDRef="(\d+)"><hp:t>[^<]+/g) || []).map((r) => r.match(/charPrIDRef="(\d+)"/)[1]);
+    const runs = (noTbl.match(/<hp:run [^>]*>[\s\S]*?<\/hp:run>/g) || []).filter((r) => /<hp:t(?:\s[^>]*)?>[^<]+/.test(r)).map((r) => attr(r, 'charPrIDRef')).filter(Boolean);
     const card = { font: fontFace ? { family: fontFace, eastAsia: fontFace } : undefined };
     if (runs[0]) card.title = { ...charPr[runs[0]], align: 'center' };
     const h2id = runs.slice(1).find((id) => charPr[id] && charPr[id].bold); if (h2id) card.h2 = charPr[h2id];
