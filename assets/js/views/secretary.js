@@ -318,6 +318,7 @@
 
   async function dashHTML(tab, u) {
     if (tab === 'office') return officeHTML(u);
+    if (tab === 'blog' && WD.secBlog) return WD.secBlog.html(u);
     if ((tab === 'auto' || tab === 'insight') && WD.secExtra) return WD.secExtra.html(tab, u);
     const d = await loadData(false);
     const note = d.err ? `<div class="alert alert-info mb-s">${I('info')}<span>${esc(d.err)}${d.months?.length || d.consult?.items?.length ? ' (마지막으로 받은 데이터를 보여 드려요)' : ''}</span></div>` : '';
@@ -333,7 +334,7 @@
     const all = list();
     const pending = all.filter((b) => !b.rejected && b.brief.plan.some((p) => p.gate !== 'auto' && !['done', 'rejected'].includes(stepState(b, p))));
     const top = WD.isTop(u);
-    const tabs = [['board', `작업 보드${pending.length ? ` <em>${pending.length}</em>` : ''}`, 'flow'], ['accounting', '회계', 'chart'], ['office', '사무', 'doc'], ['marketing', '마케팅', 'megaphone'], ['consult', '상담', 'inbox'], ...(WD.secExtra ? [['insight', '인사이트', 'sparkles'], ['auto', '자동 승인·알림', 'lock']] : [])];
+    const tabs = [['board', `작업 보드${pending.length ? ` <em>${pending.length}</em>` : ''}`, 'flow'], ['accounting', '회계', 'chart'], ['office', '사무', 'doc'], ['marketing', '마케팅', 'megaphone'], ['consult', '상담', 'inbox'], ...(WD.secBlog ? [['blog', '블로그', 'edit']] : []), ...(WD.secExtra ? [['insight', '인사이트', 'sparkles'], ['auto', '자동 승인·알림', 'lock']] : [])];
     el.innerHTML = `<div class="page">
       <div class="page-head"><div><small class="muted">회계 · 사무 · 마케팅 · 상담</small><h1>AI 비서</h1><p class="muted">한 줄로 시키면 AI가 관련 정보를 모아 분석하고, 한 장 브리핑으로 정리한 뒤 승인한 단계만 실행합니다. 발송·장부 확정·일정 등록은 승인해야만 실행되고, 이체·계약 서명은 사람이 직접 합니다.</p></div>${top ? `<div><button type="button" class="btn sm" data-sec-key>${I('lock', 'xs')} 승인 키 ${approveKey() ? '●●●●' : '<em class="t-warn">미설정</em>'}</button></div>` : ''}</div>
       <section class="card"><form class="sec-cmd" data-sec-form><input name="cmd" maxlength="2000" placeholder="${top ? '예) 이번 달 회계 정리하고 예산 넘은 항목 알려줘' : '명령은 대표·관리자만 보낼 수 있어요'}" ${top ? '' : 'disabled'} autocomplete="off"><button class="btn primary" ${top ? '' : 'disabled'}>${I('send', 'xs')} 시키기</button></form>
@@ -351,6 +352,7 @@
       if (tabNow !== curTab || !body.isConnected) return;
       body.innerHTML = html;
       if (tabNow === 'accounting' && WD.secAcct) WD.secAcct.bind(body, { sendCmd, rerender });
+      if (tabNow === 'blog' && WD.secBlog) WD.secBlog.bind(body, u, { sendCmd, rerender });
       if (WD.secExtra) WD.secExtra.bind(tabNow, body, u, { sendCmd, rerender });
     }
     if (WD.secExtra?.receiptFab && top) WD.secExtra.receiptFab(el);
@@ -472,7 +474,7 @@
   }
 
   V.secretary = async (el, params, query, u) => {
-    if (query?.tab && ['board', 'accounting', 'office', 'marketing', 'consult'].includes(query.tab)) curTab = query.tab;
+    if (query?.tab && ['board', 'accounting', 'office', 'marketing', 'consult', 'blog', 'insight', 'auto'].includes(query.tab)) curTab = query.tab;
     await render(el, u);
     // 실행 중인 단계가 있으면 상태 조회 (서버 실행 결과 반영)
     const running = list().filter((b) => Object.values(b.steps || {}).some((x) => x.status === 'running')).slice(0, 5);
