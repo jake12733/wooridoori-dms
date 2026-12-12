@@ -547,13 +547,15 @@ ${sourceText}
   }
 
   /** OpenAI 스타일 멀티턴 대화 + 깊은 사고(Thinking) 모드 */
-  async function chat({ messages = [], thinking = false, useCompanyContext = true, user = null, onText = null }) {
+  async function chat({ messages = [], thinking = false, useCompanyContext = true, user = null, onText = null, fileFormat = '' }) {
     const u = user || WD.auth?.currentRaw?.();
     const ctxText = useCompanyContext && u ? buildCompanyContext(u) : '';
     const systemInstruction = [
       '당신은 우리두리사회적협동조합 문서관리시스템의 자체 AI 비서 "우리두리 AI"입니다.',
       '항상 정확하고 실무에 바로 쓸 수 있는 한국어로 답변하세요. 사내 데이터가 제공된 경우 그 근거를 바탕으로 답하고, 없는 정보는 추측하지 마세요.',
       '링크(URL)나 캡처 이미지가 주어지면 "지원하지 않습니다"라고 거절하지 말고, 제공된 링크 내용·이미지로 분석하세요. 확인하지 못한 부분만 [확인 필요]로 표시하세요.',
+      '이 앱은 PDF·한글(HWPX)·워드(DOCX)·엑셀(XLSX)·파워포인트(PPTX)·이미지(PNG/JPG)·CSV·TXT·Markdown(MD)·HTML·구글 시트 파일을 직접 만듭니다. 파일 형식을 만들 수 없다거나, 복사해서 다른 프로그램에 붙여넣으라거나, 인쇄해서 PDF로 저장하라고 안내하지 마세요. 형식 요청에는 내용만 문서답게 작성하면 앱이 답변 아래 [파일로 받기]로 그 형식 파일을 만듭니다. HWP 요청은 한글에서 바로 열리는 HWPX로 만들어집니다.',
+      fileFormat ? `[이번 요청] 사용자가 "${fileFormat}" 파일을 원합니다. 앱이 이 답변을 그대로 ${fileFormat} 파일로 만듭니다. 인사말·설명 없이 바로 "# 제목"으로 시작하고, "## 소제목"으로 구역을 나누고, 글머리(-)·번호 목록·마크다운 표로 문서답게 작성하세요.${/PPT|파워포인트/.test(fileFormat) ? ' 발표자료이므로 "## 소제목" 하나가 슬라이드 한 장입니다. 슬라이드마다 핵심 글머리 3~6개, 문장은 짧게 쓰세요.' : ''} 파일 생성 가능 여부는 언급하지 마세요.` : '',
       thinking ? '복잡한 질문이나 기획/분석 요청에는 단계별로 논리적으로 사고한 뒤 명확한 결론과 실행 항목을 제시하세요.' : '',
       ctxText ? `\n[현재 사내 시스템 데이터]\n${ctxText}` : '',
     ].filter(Boolean).join('\n');

@@ -261,7 +261,7 @@
       calls: [], dataCtx: '', regCtx: '',
       route: { intent, via: 'opct', targets: target ? [{ id: target.id, title: target.title, via: 'OPCT 지정', score: 1 }] : [], refs: [], template: null },
       sources: [{ label: 'OPCT 작업 파일 ' + fileName, via: 'OPCT', format: result.kind === 'sheet' ? 'sheet' : 'markdown' }],
-      opct: { id: t.id, type: t.type, instruction: t.instruction, createdAt: t.createdAt || null, folder: t.folder, format: ['pdf', 'hwpx', 'docx', 'xlsx', 'gsheet'].includes(t.format) ? t.format : null },
+      opct: { id: t.id, type: t.type, instruction: t.instruction, createdAt: t.createdAt || null, folder: t.folder, format: (WD.fmtx?.ORDER || ['pdf', 'hwpx', 'docx', 'xlsx', 'gsheet', 'pptx', 'png', 'jpg', 'csv', 'txt', 'md', 'html']).includes(t.format) ? t.format : null },
     };
     const fileId = await WD.files.put(new Blob([JSON.stringify(payload)], { type: 'application/json' }), { name: `${job.id}.json` });
     WD.tx((db) => {
@@ -468,7 +468,7 @@
     const now = new Date();
     const req = {
       v: 1, id: newReqId(now), command: cmd, docId: main?.id || null, docTitle: main?.title || null,
-      from: u.role, createdAt: now.toISOString(), status: 'queued', ...(((f) => (f ? { format: f } : {}))(['pdf', 'hwpx', 'docx', 'xlsx', 'gsheet'].includes(opts.format) ? opts.format : WD.fmtx?.detect?.(cmd) || null)),
+      from: u.role, createdAt: now.toISOString(), status: 'queued', ...(((f) => (f ? { format: f } : {}))((WD.fmtx?.ORDER || ['pdf', 'hwpx', 'docx', 'xlsx', 'gsheet', 'pptx', 'png', 'jpg', 'csv', 'txt', 'md', 'html']).includes(opts.format) ? opts.format : WD.fmtx?.detect?.(cmd) || null)),
       ...(main ? { content: main.content } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(opts.mode ? { mode: String(opts.mode).replace(/[^\w-]/g, '').slice(0, 20) } : {}),

@@ -1,6 +1,8 @@
 /* =========================================================================
  * 문서 형식 내보내기 (WD.fmtx)
  *  - PDF(A4 · 쪽번호) / 한글 HWPX(OWPML) / 한글용 DOCX / 엑셀 XLSX(ExcelJS) / 구글 시트(Apps Script 커넥터)
+ *  - + docexport-plus.js: 파워포인트 PPTX / 이미지 PNG·JPG / CSV / TXT / Markdown / HTML (HWP 요청은 HWPX로)
+ *  - exportModel(): 문서함에 없는 내용(AI 채팅 답변)도 같은 보안 게이트로 파일로 내보냄
  *  - 한 줄 명령에 "PDF로 / 한글로 / 엑셀로 / 구글 시트에" 같은 말이 있으면 문서 생성 직후 그 형식으로 바로 내보냄
  *  - 반출은 기존 보안 게이트(WD.sec.exportDoc: 대표·관리자만 + 감사 로그)를 그대로 통과
  *  - 구글 시트 전송: 대표 전용 폴더 문서 거부 + 개인정보 마스킹(주민번호·카드)
@@ -18,8 +20,16 @@
     docx: { label: '한글용 DOCX', ext: 'docx', icon: 'doc' },
     xlsx: { label: '엑셀(XLSX)', ext: 'xlsx', icon: 'sheet' },
     gsheet: { label: '구글 시트', ext: null, icon: 'sheet' },
+    pptx: { label: '파워포인트(PPTX)', ext: 'pptx', icon: 'file' },
+    png: { label: '이미지(PNG)', ext: 'png', icon: 'file' },
+    jpg: { label: '이미지(JPG)', ext: 'jpg', icon: 'file' },
+    csv: { label: 'CSV', ext: 'csv', icon: 'sheet' },
+    txt: { label: '텍스트(TXT)', ext: 'txt', icon: 'file' },
+    md: { label: '마크다운(MD)', ext: 'md', icon: 'file' },
+    html: { label: '웹페이지(HTML)', ext: 'html', icon: 'file' },
   };
-  const ORDER = ['pdf', 'hwpx', 'xlsx', 'gsheet', 'docx'];
+  const ORDER = ['pdf', 'hwpx', 'docx', 'xlsx', 'gsheet', 'pptx', 'png', 'jpg', 'csv', 'txt', 'md', 'html'];
+  const HWP_NOTE = '한글 2014 이상에서 바로 열립니다. .hwp가 꼭 필요하면 한글에서 [다른 이름으로 저장 → HWP]로 저장하세요.';
   const xesc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
   const hesc = (s) => (WD.esc ? WD.esc(s) : xesc(s));
   const loadScript = (src) => WD.ui.loadScript(src);
@@ -37,8 +47,15 @@
     if (/(구글\s*(시트|스프레드\s*시트|드라이브\s*시트)|google\s*sheets?|g\s*시트|스프레드\s*시트)/i.test(t)) return 'gsheet';
     if (/(엑셀|excel|xlsx|\.xls\b)/i.test(t)) return 'xlsx';
     if (/(hwpx|\bhwp\b|한컴|아래아\s*한글|한글\s*(파일|문서|양식|형식)|한글\s*(로|으로)\s*(만들|저장|뽑|내보|변환|줘|주세요|작성))/i.test(t)) return 'hwpx';
+    if (/(\bpptx?\b|피피티|파워\s*포인트|powerpoint|슬라이드|발표\s*자료|프레젠테이션)/i.test(t)) return 'pptx';
     if (/(워드|word|docx)\s*(파일|문서|로|으로)?/i.test(t)) return 'docx';
     if (/(\bpdf\b|피디에프)/i.test(t)) return 'pdf';
+    if (/\bcsv\b/i.test(t)) return 'csv';
+    if (/(마크다운|markdown|\bmd\s*(파일|로|으로|형식)|\.md\b)/i.test(t)) return 'md';
+    if (/(\bhtml?\b|웹\s*페이지|웹\s*문서)\s*(파일|로|으로|형식|만들|저장)/i.test(t) || /\bhtml\b/i.test(t)) return 'html';
+    if (/(\btxt\b|메모장|텍스트\s*(파일|문서|형식|로|으로))/i.test(t)) return 'txt';
+    if (/(\bjpe?g\b|제이펙)/i.test(t)) return 'jpg';
+    if (/(\bpng\b|(이미지|그림)\s*(파일|으로|로|형식|한\s*장)|사진\s*(파일|으로|형식)|캡처\s*(파일|이미지|으로|로))/i.test(t)) return 'png';
     return null;
   }
 
@@ -120,14 +137,18 @@
     if (m.kind === 'doc' && m.html) return m.html;
     return m.blocks.map((b) => b.t === 'h' ? `<h${Math.min(b.level, 3)}>${hesc(b.text)}</h${Math.min(b.level, 3)}>` : b.t === 'table' ? `<table>${b.rows.map((r, i) => `<tr>${r.map((c) => i === 0 ? `<th>${hesc(c)}</th>` : `<td>${hesc(c)}</td>`).join('')}</tr>`).join('')}</table>` : `<p>${hesc(b.text)}</p>`).join('');
   }
-  async function toPdf(m) {
-    await loadScript(WD.ui.LIBS.html2pdf);
+  function printable(m) {
     const node = WD.editors.doc.printable(m.title, blocksToHtml(m));
     node.style.width = '718px'; node.style.background = '#fff'; node.style.boxSizing = 'border-box';
     const st = document.createElement('style');
     st.textContent = '.print-doc table{border-collapse:collapse;width:100%;margin:6px 0}.print-doc td,.print-doc th{border:1px solid #888;padding:4px 6px;font-size:12px}.print-doc th{background:#eef2f7}.print-doc tr{page-break-inside:avoid}';
     try { if (WD.style && WD.style.enabled() && WD.style.list().length) st.textContent += WD.style.css(WD.style.theme(m)); } catch (e) { /* 기본 서식 유지 */ }
     node.prepend(st);
+    return node;
+  }
+  async function toPdf(m) {
+    await loadScript(WD.ui.LIBS.html2pdf);
+    const node = printable(m);
     const w = window.html2pdf().set({ margin: [10, 10, 14, 10], filename: 'x.pdf', image: { type: 'jpeg', quality: 0.95 }, html2canvas: { scale: 2, useCORS: true }, jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }, pagebreak: { mode: ['css', 'legacy'], avoid: ['tr', 'h1', 'h2', 'h3'] } }).from(node).toPdf();
     const pdf = await w.get('pdf');
     const n = pdf.internal.getNumberOfPages();
@@ -321,21 +342,56 @@
   }
 
   /* ---------- 실행 ---------- */
-  async function build(d, fmt) {
-    const m = model(d);
+  async function build(d, fmt) { return buildModel(model(d), fmt); }
+  async function buildModel(m, fmt) {
+    const P = WD.fmtxPlus;
+    if (fmt === 'hwp') fmt = 'hwpx';
+    if (P && fmt === 'pptx') return P.toPptx(m);
+    if (P && (fmt === 'png' || fmt === 'jpg')) return P.toImage(m, fmt);
+    if (P && fmt === 'csv') return P.toCsv(m);
+    if (P && fmt === 'txt') return P.toTxt(m);
+    if (P && fmt === 'md') return P.toMd(m);
+    if (P && fmt === 'html') return P.toHtml(m);
     if (fmt === 'pdf') return toPdf(m);
     if (fmt === 'hwpx') return toHwpx(m);
     if (fmt === 'docx') return toDocx(m);
     if (fmt === 'xlsx') return toXlsx(m);
     throw new Error('알 수 없는 형식: ' + fmt);
   }
-  const handles = (kind, fmt) => (kind === 'doc' || kind === 'sheet') && !!FORMATS[fmt] && !(kind === 'sheet' && fmt === 'xlsx');
+  const handles = (kind, fmt) => (kind === 'doc' || kind === 'sheet') && !!FORMATS[fmt] && !(kind === 'sheet' && (fmt === 'xlsx' || fmt === 'csv'));
+  const fileName = (title, fmt) => `${ymd()}_${safeBase(title)}.${FORMATS[fmt === 'hwp' ? 'hwpx' : fmt].ext}`;
+  /**
+   * 문서함 밖 내용(AI 채팅 답변 등)을 파일로. m: 문서 모델(WD.fmtxPlus.mdToModel 결과)
+   * 반환 {ok, name, url?}. 권한·감사 로그는 WD.sec.exportDoc 그대로.
+   */
+  async function exportModel(m, fmt, { source = 'ai-chat', quiet = false } = {}) {
+    if (fmt === 'hwp') fmt = 'hwpx';
+    if (!FORMATS[fmt]) throw new Error('알 수 없는 형식: ' + fmt);
+    const target = { type: source, id: null, title: m.title };
+    if (fmt === 'gsheet') {
+      if (!gsReady()) {
+        const name = fileName(m.title, 'xlsx');
+        const ok = await WD.sec.exportDoc(target, 'XLSX', async () => { WD.sec.saveBlob(await toXlsx(m), name); });
+        if (ok && !quiet) WD.ui.toast('구글 시트 연결 전이라 엑셀 파일로 내려받았습니다. Google 시트에서 [파일 > 가져오기]로 열 수 있어요.', 'info');
+        return { ok, name, fmt: 'xlsx' };
+      }
+      let res = null;
+      const ok = await WD.sec.exportDoc(target, 'GSHEET', async () => { res = await toGsheet({ id: null, kind: 'doc', folderId: null }, m); });
+      if (ok && res?.url) { window.open(res.url, '_blank', 'noopener'); lastSheets.unshift({ at: new Date().toISOString(), title: m.title, url: res.url }); lastSheets.length = Math.min(lastSheets.length, 10); saveCfg({ recent: lastSheets }); }
+      return { ok, name: m.title, url: res?.url || '', fmt };
+    }
+    const name = fileName(m.title, fmt);
+    if (!quiet) WD.ui.toast(`${FORMATS[fmt].label} 만드는 중…`);
+    const ok = await WD.sec.exportDoc(target, fmt.toUpperCase(), async () => { WD.sec.saveBlob(await buildModel(m, fmt), name); });
+    return { ok, name, fmt };
+  }
   /** 보안 게이트 통과 후 내보내기. 반환: 성공 여부 */
   async function run(dOrId, fmt, { quiet = false } = {}) {
     const d = typeof dOrId === 'string' ? WD.doc(dOrId) : dOrId;
     if (!d) { WD.ui.toast('문서를 찾을 수 없습니다.', 'error'); return false; }
+    if (fmt === 'hwp') fmt = 'hwpx';
     if (!FORMATS[fmt]) return false;
-    if (fmt === 'xlsx' && d.kind === 'sheet' && WD.exportDoc) return WD.exportDoc(d, 'xlsx');
+    if ((fmt === 'xlsx' || fmt === 'csv') && d.kind === 'sheet' && WD.exportDoc) return WD.exportDoc(d, fmt);
     if (fmt === 'gsheet') {
       if (!gsReady()) {
         const ok = await WD.sec.exportDoc(d, 'XLSX', async () => { WD.sec.saveBlob(d.kind === 'sheet' ? await WD.editors.sheet.toXlsxBlob(WD.latest(d.id).content) : await build(d, 'xlsx'), `${ymd()}_${safeBase(d.title)}.xlsx`); });
@@ -356,7 +412,7 @@
     if (!quiet) WD.ui.toast(`${FORMATS[fmt].label} 만드는 중…`);
     return WD.sec.exportDoc(d, fmt.toUpperCase(), async () => {
       const blob = await build(d, fmt);
-      WD.sec.saveBlob(blob, `${ymd()}_${safeBase(d.title)}.${FORMATS[fmt].ext}`);
+      WD.sec.saveBlob(blob, fileName(d.title, fmt));
     });
   }
   const lastSheets = Array.isArray(cfg().recent) ? cfg().recent : [];
@@ -369,7 +425,10 @@
     if (!d || (d.kind !== 'doc' && d.kind !== 'sheet')) return '';
     const def = cfg().def || '';
     const I = (n) => (WD.icon ? WD.icon(n, 'xs') : '');
-    return `<span class="fmtx-bar row gap-s wrap" data-fmtx-bar>${compact ? '' : '<span class="tiny muted">파일로 만들기</span>'}${['pdf', 'hwpx', 'xlsx', 'gsheet'].map((k) => `<button type="button" class="btn sm ${k === def ? 'primary' : 'ghost'}" data-fmtx="${k}" data-doc="${hesc(docId)}" title="${FORMATS[k].label}로 내보내기 (기록됨)">${I(FORMATS[k].icon)} ${FORMATS[k].label}</button>`).join('')}<button type="button" class="btn sm ghost" data-fmtx="docx" data-doc="${hesc(docId)}" title="한글·워드에서 여는 DOCX (HWPX가 안 열릴 때)">${I('doc')} DOCX</button></span>`;
+    const btn = (k) => `<button type="button" class="btn sm ${k === def ? 'primary' : 'ghost'}" data-fmtx="${k}" data-doc="${hesc(docId)}" title="${k === 'hwpx' ? HWP_NOTE : k === 'docx' ? '한글·워드에서 여는 DOCX (HWPX가 안 열릴 때)' : FORMATS[k].label + '로 내보내기 (기록됨)'}">${I(FORMATS[k].icon)} ${k === 'docx' ? 'DOCX' : FORMATS[k].label}</button>`;
+    const main = ['pdf', 'hwpx', 'xlsx', 'gsheet', 'pptx', 'docx'];
+    const more = ORDER.filter((k) => !main.includes(k));
+    return `<span class="fmtx-bar row gap-s wrap" data-fmtx-bar>${compact ? '' : '<span class="tiny muted">파일로 만들기</span>'}${main.map(btn).join('')}<details class="fmtx-more" style="display:inline-block"><summary class="btn sm ghost" style="list-style:none;cursor:pointer">더보기 ▾</summary><span class="row gap-s wrap" style="margin-top:4px">${more.map(btn).join('')}</span></details></span>`;
   }
   document.addEventListener('click', async (e) => {
     const b = e.target.closest && e.target.closest('[data-fmtx][data-doc]');
@@ -389,6 +448,7 @@
     const v = String(t.value || '');
     if (v.trim().length >= 4) lastCmd = { text: v, at: Date.now() };
   }, true);
+  function consumeCmd() { lastCmd = { text: '', at: 0 }; forced = null; }
   function pendingFormat(note) {
     if (forced && Date.now() - forced.at < 20 * 60 * 1000) { const f = forced.fmt; forced = null; return f; }
     if (!/AI|OPCT/i.test(String(note || ''))) return null;
@@ -467,5 +527,5 @@
     $('[data-gs-clear]')?.addEventListener('click', () => { saveCfg({ gsUrl: '', gsKey: '' }); WD.ui.toast('구글 시트 연결을 해제했습니다.'); renderSettings(host); });
   }
 
-  WD.fmtx = { FORMATS, ORDER, detect, htmlToBlocks, sheetToTables, model, build, run, handles, barHTML, renderSettings, gsReady, gsCall, cfg, saveCfg, _sheetsFor: sheetsFor, _toHwpx: toHwpx, _toDocx: toDocx, _toXlsx: toXlsx, _toPdf: toPdf, _hook: hook };
+  WD.fmtx = { FORMATS, ORDER, HWP_NOTE, detect, exportModel, buildModel, fileName, consumeCmd, _printable: printable, _blocksToHtml: blocksToHtml, htmlToBlocks, sheetToTables, model, build, run, handles, barHTML, renderSettings, gsReady, gsCall, cfg, saveCfg, _sheetsFor: sheetsFor, _toHwpx: toHwpx, _toDocx: toDocx, _toXlsx: toXlsx, _toPdf: toPdf, _hook: hook };
 })();
