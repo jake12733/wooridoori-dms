@@ -198,6 +198,7 @@
     const d = D();
     const dup = (WD.db.aiJobs || []).find((j) => j.source === 'opct' && j.opctId === t.id);
     if (dup) return { dup: true, jobId: dup.id };
+    if (t.type === 'sns_draft' && WD.sns?.blogDrafts?.list?.().some((x) => x.opctId === t.id)) return { dup: true };
 
     if (t.type === 'sns_draft') {
       if (!WD.sns?.blogDrafts) throw new Error('SNS 모듈이 없습니다.');
@@ -374,7 +375,7 @@
   // 승인·반려 직후 결과를 바로 outbox에 남김 (연결·권한이 있을 때만)
   function hookDecisions() {
     const d = D(); if (!d || d.__opctHooked) return; d.__opctHooked = true;
-    const kick = () => setTimeout(async () => { try { const h = await loadHandle(); if (h && WD.isTop(WD.auth.currentRaw()) && (await permission(h, false)) === 'granted') await syncNow({ handle: h }); } catch (e) { /* noop */ } }, 300);
+    const kick = () => setTimeout(async () => { try { if (cloudOn()) await cloudSync(); } catch (e) { /* noop */ } try { const h = await loadHandle(); if (h && WD.isTop(WD.auth.currentRaw()) && (await permission(h, false)) === 'granted') await syncNow({ handle: h }); } catch (e) { /* noop */ } }, 300);
     for (const fn of ['applyJob', 'rejectJob']) { const orig = d[fn]; if (typeof orig !== 'function') continue; d[fn] = function (...a) { const r = orig.apply(this, a); Promise.resolve(r).then(kick, () => {}); return r; }; }
   }
   hookDecisions();
@@ -425,7 +426,10 @@
     const cmd = String(command || '').trim();
     if (!cmd) throw new Error('보낼 명령을 입력해 주세요.');
     if (cmd.length > CMD_MAX) throw new Error(`명령이 너무 깁니다 (${CMD_MAX}자 이하).`);
-    const h = opts.handle || (await connectedHandle(true));
+    const viaCloud = cloudOn() && !opts.handle;
+    let h = opts.handle || null;
+    if (!viaCloud) h = await connectedHandle(true);
+    else { try { const hh = await loadHandle(); if (hh && (await permission(hh, false)) === 'granted') h = hh; } catch (e) { /* 폴더는 선택 */ } }
     const ids = [...new Set([opts.docId, ...(Array.isArray(opts.attachments) ? opts.attachments : [])].filter(Boolean))].slice(0, ATT_DOCS);
     const attachments = ids.map((id) => attachmentOf(id, u)); // 대표 전용·권한 없음이면 여기서 거부 (파일 안 씀)
     const main = opts.docId ? attachments.find((a) => a.id === opts.docId) : null;
@@ -439,12 +443,12 @@
       source: 'wooridoori-dms', responseFile: '_sync/responses/<id>.json', inboxDir: '_sync/inbox',
     };
     req.responseFile = '_sync/responses/' + req.id + '.json';
-    const dir = await dirAt(h, '_sync/requests');
-    await writeJson(dir, req.id + '.json', req);
+    if (viaCloud) { await relay('relay_enqueue', { request: req }); req.via = 'server'; }
+    if (h) { try { await writeJson(await dirAt(h, '_sync/requests'), req.id + '.json', req); } catch (e) { if (!viaCloud) throw e; } }
     const list = requests();
     list.unshift({ id: req.id, command: cmd.slice(0, 300), docId: req.docId, docTitle: req.docTitle, createdAt: req.createdAt, status: 'queued', summary: '', questions: [], files: [], inboxIds: [], finishedAt: null, replyTo: req.replyTo || null, notified: false });
     saveRequests(list);
-    WD.auditTx('OPCT_REQUEST', { type: 'opct', id: req.id, name: req.docTitle || '' }, `OPCT 명령 요청 · "${cmd.slice(0, 80)}"${attachments.length ? ' · 첨부 ' + attachments.length + '건(마스킹)' : ''}${req.replyTo ? ' · 답변(' + req.replyTo + ')' : ''}`);
+    WD.auditTx(viaCloud ? 'OPCT_RELAY_REQUEST' : 'OPCT_REQUEST', { type: 'opct', id: req.id, name: req.docTitle || '' }, `OPCT 명령 요청${viaCloud ? '(24시간 서버)' : ''} · "${cmd.slice(0, 80)}"${attachments.length ? ' · 첨부 ' + attachments.length + '건(마스킹)' : ''}${req.replyTo ? ' · 답변(' + req.replyTo + ')' : ''}`);
     renderReqTable();
     return list[0];
   }
@@ -486,13 +490,20 @@
     return n;
   }
   async function readResponses(sync, u) {
-    try { checkDueSns(u); } catch (e) { /* 알림 실패는 무시 */ }
     const dir = await dirAt(sync, 'responses');
-    const res = { responses: 0, done: [], needInput: [] };
-    const list = requests(); let changed = false;
+    const items = [];
     for await (const [name, fh] of dir.entries()) {
       if (fh.kind !== 'file' || !/\.json$/i.test(name)) continue;
-      let r; try { r = JSON.parse(await readText(fh)); } catch (e) { continue; }
+      try { items.push(JSON.parse(await readText(fh))); } catch (e) { /* 깨진 파일은 건너뜀 */ }
+    }
+    return applyResponses(items, u);
+  }
+  /** 응답 목록(폴더 또는 24시간 서버) → 요청 목록 상태 갱신. done 알림은 요청당 1번 */
+  function applyResponses(items, u) {
+    try { checkDueSns(u); } catch (e) { /* 알림 실패는 무시 */ }
+    const res = { responses: 0, done: [], needInput: [] };
+    const list = requests(); let changed = false;
+    for (const r of items || []) {
       if (!r || typeof r.id !== 'string' || !/^[\w.-]{1,80}$/.test(r.id)) continue;
       const c = cleanResp(r);
       let i = list.findIndex((x) => x.id === r.id);
@@ -522,8 +533,90 @@
     return out;
   }
 
+
+  /* =====================================================================
+   * 24시간 서버(클라우드 우체통) 모드 — docs/OPCT-BRIDGE.md "클라우드 모드"
+   *   DMS ⇄ Google Apps Script 웹앱(구글 시트 연결과 같은 주소·키) ⇄ PC 릴레이 ⇄ OPCT 부서들
+   *   폴더 API가 없는 브라우저(폰)에서도 명령·결과 가져오기가 됨. 대표·관리자만.
+   * ===================================================================== */
+  const cloudOn = () => { try { return !!WD.fmtx?.gsReady?.(); } catch (e) { return false; } };
+  const relay = (action, body = {}) => WD.fmtx.gsCall({ action, ...body });
+  const HB_ONLINE_MS = 2 * 60 * 1000;
+  function serverState(hb, nowIso) {
+    if (!hb || !hb.receivedAt) return { online: false, age: null, host: '' };
+    const age = Math.max(0, new Date(nowIso || Date.now()).getTime() - new Date(hb.receivedAt).getTime());
+    return { online: age < HB_ONLINE_MS && hb.at > '2000', age, host: String(hb.host || ''), opct: !!hb.opct, queues: hb.queues || {}, running: hb.running || [] };
+  }
+  let cbusy = false;
+  async function cloudSync({ force = false } = {}) {
+    if (!cloudOn()) return { skipped: true, reason: 'off' };
+    if (cbusy) return { skipped: true };
+    cbusy = true;
+    try {
+      const u = requireTop();
+      const c = cfg();
+      const out = { cloud: true, imported: 0, duplicates: 0, errors: 0, sns: 0, reported: 0, responses: 0, done: [], needInput: [], errorList: [], exported: null };
+      const s = await relay('relay_sync', c.cloudSince && c.cloudSeq != null && c.cloudSeq !== '' ? { since: c.cloudSince, seq: c.cloudSeq } : { since: c.cloudSince || '' });
+      // ⓪ 응답 → 요청 목록
+      try { Object.assign(out, applyResponses(s.responses || [], u)); } catch (e) { out.errorList.push('responses: ' + e.message); }
+      // ① inbox → 검토 필요 (가져온 것·오류 모두 ack, 오류는 outbox로 사유 보고)
+      const acks = [], outItems = [];
+      for (const it of (s.inbox || []).slice(0, MAX_FILES_PER_SYNC)) {
+        const raw = { ...it }; delete raw._relay;
+        const id = String(raw.id || '');
+        try {
+          const r = await importTask(raw, 'server:' + safeName(id) + '.json', u);
+          if (r.dup) out.duplicates++;
+          else if (r.sns) { out.sns++; outItems.push({ v: 1, id, type: 'sns_draft', title: raw.title || '', status: 'QUEUED', note: r.outbox?.note || '', decidedBy: null, decidedAt: WD.now(), rejectReason: '' }); }
+          else out.imported++;
+        } catch (e) {
+          out.errors++; out.errorList.push((id || '(id 없음)') + ': ' + e.message);
+          if (/^[\w.-]{1,80}$/.test(id)) outItems.push({ v: 1, id, type: raw.type || '', title: String(raw.title || ''), status: 'ERROR', note: '', decidedBy: null, decidedAt: WD.now(), rejectReason: 'DMS 가져오기 오류: ' + e.message });
+        }
+        if (/^[\w.-]{1,80}$/.test(id)) acks.push(id);
+      }
+      if (acks.length) await relay('relay_ack', { inboxIds: acks });
+      // ② 승인·반려 결과 → 서버 outbox (폴더 모드와 별도 표시: opctRelayReported)
+      const decided = (WD.db.aiJobs || []).filter((j) => j.source === 'opct' && j.status !== 'REVIEW_NEEDED' && !j.opctRelayReported);
+      for (const j of decided) outItems.push({
+        v: 1, id: j.opctId, type: j.opctType, jobId: j.id, title: j.title || j.targetTitle || '', status: j.status,
+        decidedBy: j.decidedBy ? roleOf(j.decidedBy) : null, decidedAt: j.decidedAt || null,
+        rejectReason: j.status === 'REJECTED' ? String(j.decisionNote || '') : '', resultDocId: j.resultDocId || null, resultVersion: j.resultVersion || null, note: j.status === 'REJECTED' ? '' : String(j.decisionNote || ''),
+      });
+      const okOut = outItems.filter((o) => /^[\w.-]{1,80}$/.test(String(o.id || '')));
+      if (okOut.length) { await relay('relay_outbox', { items: okOut }); out.reported = decided.length; }
+      if (decided.length) { const ids = new Set(decided.map((j) => j.id)); WD.tx((db) => { db.aiJobs.forEach((j) => { if (ids.has(j.id)) j.opctRelayReported = WD.now(); }); }); }
+      // ③ 지식 베이스: 바뀌었을 때만 (마스킹된 기존 내보내기)
+      const sig = dataSig();
+      if (force || sig !== c.cloudSig || out.imported || out.reported) {
+        const snap = D().exportKbSnapshot();
+        const r = await relay('relay_kb', { kb: snap, hash: sig });
+        out.exported = snap.documents.length;
+        if (!r.unchanged) WD.auditTx('OPCT_RELAY_KB', { type: 'opct', name: 'kb' }, `24시간 서버로 지식 베이스 보냄 · 문서 ${snap.documents.length}건 (마스킹)`);
+        saveCfg({ cloudSig: dataSig() });
+      }
+      if (out.imported || out.sns || out.errors) WD.auditTx('OPCT_RELAY_IMPORT', { type: 'opct', name: 'server' }, `24시간 서버에서 가져옴 · 검토 필요 ${out.imported} · SNS ${out.sns} · 중복 ${out.duplicates} · 오류 ${out.errors}`);
+      const st = serverState(s.heartbeat, s.now);
+      saveCfg({ cloudSince: s.unchanged ? (c.cloudSince || s.now || '') : (s.now || c.cloudSince || ''), cloudSeq: s.seq != null ? String(s.seq) : '', cloudLast: WD.now(), cloudHb: s.heartbeat || null, cloudNow: s.now || null, cloudResult: { imported: out.imported, sns: out.sns, errors: out.errors, reported: out.reported, responses: out.responses, online: st.online, errorList: out.errorList.slice(0, 5) } });
+      if (out.responses) renderReqTable();
+      return out;
+    } finally { cbusy = false; }
+  }
+  async function cloudTick() {
+    try {
+      if (WD.dbReady) await WD.dbReady;
+      const u = WD.auth?.currentRaw?.(); if (!u || !WD.isTop(u) || !cloudOn()) return;
+      const r = await cloudSync();
+      if (r && !r.skipped && (r.imported || r.sns)) WD.ui?.toast?.(`24시간 서버에서 작업 ${r.imported + r.sns}건을 가져왔습니다. [검토 필요]에서 확인하세요.`);
+      else if (r && !r.skipped && r.done?.length) WD.ui?.toast?.('OPCT 완료: ' + (r.done[0].summary || r.done[0].command || '').slice(0, 60));
+      if (r && !r.skipped && r.needInput?.length) WD.ui?.toast?.('OPCT가 질문을 보냈습니다. 자동화·연결 > OPCT 요청 현황에서 답해 주세요.', 'error');
+    } catch (e) { console.warn('[opct-relay]', e.message); }
+  }
+  if (typeof window !== 'undefined') { setInterval(cloudTick, 60000); setTimeout(cloudTick, 5000); }
+  async function serverStatus() { const r = await relay('relay_status'); return { ...serverState(r.heartbeat, r.now), counts: r.counts || {} }; }
+
   /* ---------------- [🖥 OPCT로 실행] 버튼 (한 줄 문서 AI · AI 채팅 입력 옆) ---------------- */
-  const canShowBtn = () => { try { return supported() && !!cfg().connected && WD.isTop(WD.auth.currentRaw()); } catch (e) { return false; } };
+  const canShowBtn = () => { try { return ((supported() && !!cfg().connected) || cloudOn()) && WD.isTop(WD.auth.currentRaw()); } catch (e) { return false; } };
   function docIdFromDai(form) {
     const sel = form?.querySelector('select[name="target"]')?.value; if (sel) return sel;
     const text = form?.querySelector('textarea[name="prompt"]')?.value || '';
@@ -546,7 +639,7 @@
       try {
         const r = await send(text, { docId: isDai ? docIdFromDai(form) : null });
         if (ta) ta.value = '';
-        WD.ui.toast('OPCT로 보냈습니다 (' + r.id + '). OPCT가 꺼져 있으면 켜질 때 처리됩니다.');
+        WD.ui.toast('OPCT로 보냈습니다 (' + r.id + '). ' + (cloudOn() ? '24시간 서버가 받아 처리합니다 (서버가 꺼져 있으면 켜질 때 처리).' : 'OPCT가 꺼져 있으면 켜질 때 처리됩니다.'));
       } catch (e) { if (e.name !== 'AbortError') WD.ui.toast(e.message, 'error'); }
       b.disabled = false;
     });
@@ -580,7 +673,7 @@
     const esc = WD.esc; const list = requests().slice(0, 20);
     const tag = (s) => '<span class="tag ' + (s === 'done' ? 'ok' : s === 'running' ? 'info' : s === 'failed' || s === 'error' ? 'danger' : s === 'need_input' ? 'warn' : '') + '">' + (STATUS_LABEL[s] || esc(s)) + '</span>';
     el.innerHTML = '<div class="card mt-s" data-opct-req><h4>OPCT 요청 현황 <small class="muted">(최근 20건)</small></h4>' +
-      '<p class="tiny muted">한 줄 문서 AI·AI 채팅의 <b>[🖥 OPCT로 실행]</b>으로 보낸 명령입니다. OPCT가 꺼져 있으면 요청은 폴더에 <b>대기</b>했다가 켜지면 처리됩니다. 결과 초안은 [검토 필요]로 들어오며, 승인 전에는 문서함에 반영되지 않습니다.</p>' +
+      '<p class="tiny muted">한 줄 문서 AI·AI 채팅의 <b>[🖥 OPCT로 실행]</b>으로 보낸 명령입니다. OPCT(24시간 서버)가 꺼져 있으면 요청은 <b>대기</b>했다가 켜지면 처리됩니다. 결과 초안은 [검토 필요]로 들어오며, 승인 전에는 문서함에 반영되지 않습니다.</p>' +
       (list.length ? '<table class="tbl"><thead><tr><th>시각</th><th>명령</th><th>상태</th><th>요약</th><th></th></tr></thead><tbody>' + list.map((r) =>
         '<tr><td class="tiny">' + (r.createdAt ? WD.fmtDT(r.createdAt) : '-') + '</td><td class="tiny">' + esc(r.command.length > 60 ? r.command.slice(0, 60) + '…' : r.command) + (r.docTitle ? '<br><small class="muted">📎 ' + esc(r.docTitle) + '</small>' : '') + '</td><td>' + tag(r.status) + '</td><td class="tiny">' + esc(r.summary || '') +
         (r.status === 'need_input' && r.questions?.length ? '<br><b>질문</b>: ' + r.questions.map(esc).join('<br>') : '') + '</td><td>' +
@@ -605,7 +698,10 @@
     const permTag = !s.connected ? '<span class="tag">미연결</span>' : s.permission === 'granted' ? '<span class="tag ok">연결됨</span>' : '<span class="tag warn">권한 다시 허용 필요</span>';
     el.innerHTML = '<div class="card mt-s" data-opct-card><h4>' + I('link', 'xs') + ' OPCT 연결 폴더 <small class="muted">(데이터 다리)</small></h4>' +
       '<p class="tiny muted">PC 폴더(예: <b>문서\\우리두리-AI</b>)를 연결하면 <code>_sync/</code> 아래로 지식 베이스를 내보내고(개인정보 마스킹 · 대표 전용 제외), OPCT·MCP가 넣은 작업 파일(<code>_sync/inbox</code>)을 <b>검토 필요</b> 초안으로 가져옵니다. 승인 전에는 문서함에 아무것도 반영되지 않으며, 승인·반려 결과는 <code>_sync/outbox</code>에 남깁니다.</p>' +
-      (s.supported ? '' : '<div class="alert-info slim">' + I('warn', 'xs') + ' 이 브라우저는 폴더 연결을 지원하지 않습니다. PC의 <b>크롬 또는 엣지</b>에서 열어 주세요.</div>') +
+      '<div class="card slim mt-s" data-opct-server><b>24시간 서버</b> <span data-srv-state class="tiny muted">' + (cloudOn() ? '확인 중…' : '미설정') + '</span>' +
+      '<p class="tiny muted">' + (cloudOn() ? '명령은 구글 클라우드 우체통에 먼저 들어가고, PC 서버(OPCT)가 24시간 받아 처리합니다. 폰에서도 [🖥 OPCT로 실행]을 쓸 수 있고, 결과는 접속할 때·60초마다 자동으로 가져옵니다. <b>서버가 꺼져 있으면 요청은 쌓였다가 켜지면 처리됩니다.</b>' : '아래 <b>문서 파일 형식 · 구글 시트 연결</b> 카드에 웹앱 주소·키를 넣으면 24시간 서버 모드가 켜집니다(폰에서도 명령 가능).') + '</p>' +
+      (cloudOn() ? '<button type="button" class="btn sm" data-opct-cloud>지금 서버와 동기화</button>' : '') + '</div>' +
+      (s.supported || cloudOn() ? (s.supported ? '' : '<div class="alert-info slim">' + I('warn', 'xs') + ' 이 브라우저는 폴더 연결을 지원하지 않습니다. 24시간 서버 모드로만 동작합니다.</div>') : '<div class="alert-info slim">' + I('warn', 'xs') + ' 이 브라우저는 폴더 연결을 지원하지 않습니다. PC의 <b>크롬 또는 엣지</b>에서 열거나 24시간 서버(구글 연결)를 설정해 주세요.</div>') +
       '<dl class="kv"><dt>상태</dt><dd>' + permTag + (s.name ? ' <b>' + esc(s.name) + '</b>' : '') + '</dd>' +
       '<dt>마지막 동기화</dt><dd>' + (s.lastSync ? WD.fmtDT(s.lastSync) : '-') + (lr ? ' · 응답 ' + (lr.responses || 0) + ' · 가져옴 ' + lr.imported + ' · SNS 초안 ' + (lr.sns || 0) + ' · 결과 보고 ' + lr.reported + ' · 오류 ' + lr.errors + (lr.exported != null ? ' · 문서 ' + lr.exported + '건 내보냄' : '') : '') + '</dd>' +
       (lr && lr.errorList?.length ? '<dt>오류</dt><dd class="tiny">' + lr.errorList.map(esc).join('<br>') + '</dd>' : '') + '</dl>' +
@@ -618,11 +714,21 @@
       '<p class="tiny muted mt-s">작업 파일 형식·보안 규칙: <code>docs/OPCT-BRIDGE.md</code> · MCP 쓰기 도구: <code>node server/mcp/wooridoori-mcp.mjs --sync "폴더"</code></p></div><div data-opct-req-slot></div>';
     renderReqTable(el.querySelector('[data-opct-req-slot]'));
     const q = (sel) => el.querySelector(sel);
+    const paintServer = async () => {
+      const box = q('[data-srv-state]'); if (!box || !cloudOn()) return;
+      try {
+        const st = await serverStatus();
+        const ago = st.age == null ? '' : st.age < 90000 ? Math.round(st.age / 1000) + '초 전' : Math.round(st.age / 60000) + '분 전';
+        box.innerHTML = (st.online ? '<span class="tag ok">🟢 온라인</span> ' : '<span class="tag">⚪ 오프라인</span> ') + WD.esc((st.host ? 'PC ' + st.host + ' · ' : '') + (ago ? '마지막 신호 ' + ago : '신호 없음') + (st.online && !st.opct ? ' · OPCT 재시작 중' : '') + ' · 서버 대기 ' + (st.counts.queued || 0) + '건 · 가져올 초안 ' + (st.counts.inboxPending || 0) + '건');
+      } catch (e) { box.textContent = '상태 확인 실패: ' + e.message; }
+    };
+    paintServer();
+    q('[data-opct-cloud]')?.addEventListener('click', async (ev) => { ev.currentTarget.disabled = true; try { const r = await cloudSync({ force: true }); if (r.skipped) WD.ui.toast('이미 동기화 중입니다.'); else WD.ui.toast(`서버 동기화 완료 · 가져옴 ${r.imported} · SNS ${r.sns} · 결과 보고 ${r.reported} · 오류 ${r.errors}`); } catch (e) { WD.ui.toast(e.message, 'error'); } renderCard(el); });
     q('[data-opct-connect]')?.addEventListener('click', async () => { try { const n = await connect(); WD.ui.toast('"' + n + '" 폴더를 연결했습니다.'); await syncNow({ force: true }); } catch (e) { if (e.name !== 'AbortError') WD.ui.toast(e.message, 'error'); } renderCard(el); });
     q('[data-opct-sync]')?.addEventListener('click', async (ev) => { ev.currentTarget.disabled = true; try { const r = await syncNow({ force: true }); if (r.skipped) WD.ui.toast('이미 동기화 중입니다.'); else WD.ui.toast(`동기화 완료 · 가져옴 ${r.imported} · SNS 초안 ${r.sns} · 결과 보고 ${r.reported} · 오류 ${r.errors}`); } catch (e) { WD.ui.toast(e.message, 'error'); } renderCard(el); });
     q('[data-opct-auto]')?.addEventListener('change', (ev) => { try { setAuto(ev.currentTarget.checked); WD.ui.toast(ev.currentTarget.checked ? '자동 동기화를 켰습니다.' : '자동 동기화를 껐습니다.'); } catch (e) { WD.ui.toast(e.message, 'error'); } });
     q('[data-opct-off]')?.addEventListener('click', async () => { try { await disconnect(); WD.ui.toast('연결을 해제했습니다. (폴더의 파일은 그대로 남습니다)'); } catch (e) { WD.ui.toast(e.message, 'error'); } renderCard(el); });
   }
 
-  WD.opct = { supported, state, connect, attach, disconnect, syncNow, setAuto, renderCard, importTask, validate, mdToHtml, cfg, TYPES, send, answer, requests, readResponses, renderReqTable, refreshButtons, STATUS_LABEL };
+  WD.opct = { supported, state, connect, attach, disconnect, syncNow, setAuto, renderCard, importTask, validate, mdToHtml, cfg, TYPES, send, answer, requests, readResponses, applyResponses, renderReqTable, refreshButtons, STATUS_LABEL, cloudOn, cloudSync, serverStatus };
 })();
