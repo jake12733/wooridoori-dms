@@ -17,7 +17,8 @@
 var FOLDER_NAME = '우리두리 DMS';
 var MAX_ROWS = 5000, MAX_COLS = 60, MAX_SHEETS = 20;
 
-function doGet() {
+function doGet(e) {
+  if (e && e.parameter && e.parameter.page === 'approve') return v2ApprovePage_();
   return out_({ ok: true, service: 'wooridoori-dms-sheets', v: 1 });
 }
 
@@ -33,6 +34,7 @@ function doPost(e) {
       case 'list': return out_(list_());
       case 'delete': return out_(remove_(req));
       default:
+        if (v2Handles_(req.action)) return out_(v2_(req));
         if (req.action === 'relay_fetch_url') return out_(fetchUrl_(req));
         if (String(req.action || '').indexOf('relay_acct_') === 0) return out_(acct_(req));
         if (String(req.action || '').indexOf('relay_') === 0) return out_(relay_(req));
@@ -288,6 +290,7 @@ function relay_(req) {
           var id = rId_(t); var ex = rGet_('inbox', id);
           if (ex && ex.data && rMeta_(ex.data).state === 'imported') { skipped++; return; }
           rMeta_(t).state = 'pending'; t._relay.updatedAt = now; rPut_('inbox', id, t, ex); ni++;
+          v2BriefStore_(t, now);
         });
         if (nr || ni) rBump_('OUT');
         return { ok: true, responses: nr, inbox: ni, skipped: skipped, now: now };
@@ -538,7 +541,7 @@ function secLedgerAppend_(p, c, status, by) {
     if (status === '확정' && amt >= SEC_BIG && c.role !== '대표') throw new Error('100만원 이상 거래는 대표 승인만 확정할 수 있습니다.');
     var id = secRowId_('L', i); ids.push(id);
     return [secDate_(r.date || r['일자']), type, r.account || r['계정과목'] || '', r.budgetItem || r['사업·예산항목'] || '', r.vendor || r['거래처'] || '',
-      String(r.memo || r['적요'] || '').slice(0, 500), amt, r.method || r['결제수단'] || '', r.evidence || r['증빙'] || '', status, by, c.briefId, new Date(), id];
+      (String(r.memo || r['적요'] || '') + v2Withholding_(r)).slice(0, 500), amt, r.method || r['결제수단'] || '', r.evidence || r['증빙'] || '', status, by, c.briefId, new Date(), id];
   });
   var sh = secSheet_('거래내역'); sh.getRange(sh.getLastRow() + 1, 1, vals.length, vals[0].length).setValues(vals);
   return { rowIds: ids, status: status, count: ids.length };
@@ -583,25 +586,27 @@ function secExec_(req, mode, now) {
   var rec = (ex && ex.data) || { briefId: briefId, steps: {}, createdAt: now };
   var results = [];
   steps.forEach(function (st) {
-    var n = String(st.n != null ? st.n : results.length + 1), action = String(st.action || ''), gate = SEC_GATE[action];
+    var n = String(st.n != null ? st.n : results.length + 1), action = String(st.action || ''), gate = SEC_GATE[action] || V2_GATE[action];
     var r = { n: n, action: action, gate: gate || 'unknown', at: now };
     var prev = rec.steps[n];
     if (prev && prev.status === 'done' && prev.action === action) { r.status = 'done'; r.duplicate = true; r.result = prev.result; results.push(r); return; }
     if (!gate) { r.status = 'failed'; r.error = '알 수 없는 action'; }
     else if (gate === 'human') { r.status = 'rejected'; r.error = '사람이 직접 하는 단계입니다(AI 실행 불가).'; }
     else if (gate === 'server' || gate === 'dms') { r.status = 'skipped'; r.note = gate === 'server' ? '서버 부서가 처리하는 단계' : 'DMS SNS 봇이 처리하는 단계'; }
-    else if (mode === 'auto' && gate !== 'auto') { r.status = 'rejected'; r.error = '승인 필요 단계 — DMS에서 대표·관리자 승인으로만 실행됩니다.'; }
+    else if (mode === 'auto' && gate !== 'auto' && !(gate === 'approve' && (r.rule = v2RuleMatch_(action, st.params || {})))) { r.status = 'rejected'; r.error = '승인 필요 단계 — DMS에서 대표·관리자 승인으로만 실행됩니다.'; }
     else {
-      try { r.result = SEC_RUN[action](st.params || {}, { briefId: briefId, who: who, role: role, n: n }); r.status = 'done'; }
+      var whoX = r.rule ? '자동승인(' + r.rule + ')' : who;
+      try { r.result = (SEC_RUN[action] || V2_RUN[action])(st.params || {}, { briefId: briefId, who: whoX, role: r.rule ? '' : role, n: n }); r.status = 'done'; }
       catch (e) { r.status = 'failed'; r.error = String((e && e.message) || e).slice(0, 300); }
     }
-    r.by = who;
+    r.by = r.rule ? '자동승인(' + r.rule + ')' : who;
     if (r.status !== 'skipped') rec.steps[n] = r;
     secLog_(briefId, n, action, r.gate, who, r.status, r.error || JSON.stringify(r.result || r.note || ''));
     results.push(r);
   });
   rec.updatedAt = now; rMeta_(rec).updatedAt = now;
   rPut_('exec', briefId, rec, ex);
+  v2BriefSync_(briefId, results);
   return { ok: true, briefId: briefId, results: results };
 }
 
