@@ -319,7 +319,7 @@
           ${canDo ? `${(job.intent === 'CREATE' || isFileEdit) ? `<select class="sm" data-apply-folder>${writable.map((f) => `<option value="${f.id}" ${f.id === job.folderId ? 'selected' : ''}>${esc(WD.folderPath(f.id))}</option>`).join('')}</select>` : ''}
             <button type="button" class="btn ${nH ? 'warn' : 'success'}" data-apply>${I('check')} ${applyLabel}</button>
             <button type="button" class="btn ghost" data-reject>${I('x')} 반려·폐기</button>
-            <button type="button" class="btn ghost" data-chain-here title="승인 전에 한 줄 더 적어 다듬기">${I('refresh', 'xs')} 이어서 수정</button>` : job.resultDocId ? `<a class="btn ghost" href="#/doc/${job.resultDocId}">${I('doc')} 적용된 문서 열기</a>` : ''}
+            <button type="button" class="btn ghost" data-chain-here title="승인 전에 한 줄 더 적어 다듬기">${I('refresh', 'xs')} 이어서 수정</button>` : job.resultDocId ? `<a class="btn ghost" href="#/doc/${job.resultDocId}">${I('doc')} 적용된 문서 열기</a>${WD.fmtx ? WD.fmtx.barHTML(job.resultDocId, { compact: true }) : ''}` : ''}
           ${job.status === 'APPLIED' && job.intent === 'EDIT' && job.resultVersion && (isTop || job.actorId === u.id || job.decidedBy === u.id) ? `<button type="button" class="btn ghost" data-revert>${I('history', 'xs')} 되돌리기 (v${job.resultVersion - 1} 내용 복원)</button>` : ''}
           ${job.status === 'SUPERSEDED' && job.supersededBy ? `<button type="button" class="btn ghost" data-open-next="${job.supersededBy}">최신 수정본 열기</button>` : ''}
           ${job.chainDepth ? `<span class="tiny muted">이어서 수정 ${job.chainDepth}차</span>` : ''}

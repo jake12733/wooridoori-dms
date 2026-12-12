@@ -27,8 +27,12 @@
   const visibleDocs = (u) => WD.db.documents.filter((d) => WD.sec.canView(d, u));
 
   /* ---------- 반출(내보내기) ---------- */
-  const FORMATS = { sheet: [['xlsx', '엑셀 (.xlsx)'], ['csv', 'CSV (.csv)']], doc: [['pdf', 'PDF (.pdf)'], ['doc', 'Word 호환 (.doc)']], hwp: [['hwp', '한글 (.hwp)'], ['hwpx', '한글 (.hwpx)']], file: [['original', '원본 파일']] };
+  const FORMATS = { sheet: [['xlsx', '엑셀 (.xlsx)'], ['csv', 'CSV (.csv)'], ['gsheet', '구글 시트'], ['pdf', 'PDF (.pdf)'], ['hwpx', '한글 (.hwpx)']], doc: [['pdf', 'PDF (.pdf)'], ['hwpx', '한글 (.hwpx)'], ['xlsx', '엑셀 (.xlsx, 표)'], ['gsheet', '구글 시트 (표)'], ['docx', '한글·워드용 (.docx)'], ['doc', 'Word 호환 (.doc)']], hwp: [['hwp', '한글 (.hwp)'], ['hwpx', '한글 (.hwpx)']], file: [['original', '원본 파일']] };
   async function exportDoc(d, fmt, live) {
+    if (WD.fmtx && (fmt === 'gsheet' || WD.fmtx.handles(d.kind, fmt)) && !(fmt === 'pdf' && d.kind === 'doc' && live?.isDirty?.())) {
+      if (live?.isDirty?.()) { WD.ui.toast('저장하지 않은 변경이 있습니다. [새 버전 저장] 후 내보내 주세요.', 'error'); return false; }
+      return WD.fmtx.run(d, fmt);
+    }
     return WD.sec.exportDoc(d, fmt.toUpperCase(), async () => {
       const v = WD.latest(d.id); const base = d.title.replace(/[\\/:*?"<>|]/g, '_');
       if (d.kind === 'sheet') {

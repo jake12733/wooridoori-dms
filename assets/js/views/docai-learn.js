@@ -176,7 +176,7 @@
           '<h4 class="mt-s">발송 대기열 ' + ob.length + '건</h4>' + (ob.length ? ob.map((o) => '<div class="dai-reg"><b>' + esc(o.channel) + '</b> <small class="muted">' + esc(o.by) + ' · ' + WD.fmtDT(o.at) + '</small><p class="pre tiny">' + esc(o.text) + '</p><div class="row gap-s"><button type="button" class="btn sm primary" data-send="' + o.id + '">보내기</button><button type="button" class="btn sm ghost" data-copy="' + o.id + '">복사</button><button type="button" class="btn sm ghost" data-drop="' + o.id + '">버리기</button></div></div>').join('') : '<p class="tiny muted">대기 중인 발송이 없습니다.</p>') +
           '<h4 class="mt-s">연결 (MCP 개념: 도구마다 다른 연결 방식을 한 목록으로)</h4><table class="tbl" data-conn><tbody><tr><td>불러오는 중…</td></tr></tbody></table>' +
           '<div class="row gap-s mt-s wrap"><button type="button" class="btn sm" data-mcp>' + I('download', 'xs') + ' 도구 목록 MCP 형식(JSON)</button><button type="button" class="btn sm" data-kbx>' + I('download', 'xs') + ' MCP용 데이터 내보내기 (server/mcp)</button><button type="button" class="btn sm" data-ics>' + I('calendar', 'xs') + ' 서류 마감 전체 .ics (캘린더 가져오기)</button></div>' +
-          '<div data-opct-slot></div><div data-storage-slot></div>' +
+          '<div data-opct-slot></div><div data-fmtx-slot></div><div data-storage-slot></div>' +
           '<h4 class="mt-s">자동화 실행 기록</h4>' + (lg.length ? '<ul class="tiny">' + lg.slice(0, 20).map((l) => '<li>' + WD.fmtDT(l.at) + ' · ' + esc(l.name) + ' → ' + esc(l.result) + '</li>').join('') + '</ul>' : '<p class="tiny muted">아직 없습니다.</p>');
         const drawConn = (h) => { const t = $('[data-conn]'); if (!t) return; t.innerHTML = '<thead><tr><th>연결</th><th>방식</th><th>상태</th><th>도구</th><th>설명</th></tr></thead><tbody>' + D.connectors(h).map((c) => '<tr><td><b>' + esc(c.name) + '</b></td><td class="tiny">' + esc(c.kind) + '</td><td>' + ({ on: '<span class="tag ok">연결</span>', ready: '<span class="tag info">준비됨</span>', off: '<span class="tag">미설정</span>', 'need-proxy': '<span class="tag warn">프록시 필요</span>', ref: '<span class="tag">참고 구현</span>' }[c.status] || c.status) + '</td><td class="tiny">' + c.tools.map(esc).join(', ') + '</td><td class="tiny">' + esc(c.note) + '</td></tr>').join('') + '</tbody>'; };
         drawConn(null); D.proxyHealth().then(drawConn);
@@ -189,7 +189,7 @@
         $('[data-mcp]').addEventListener('click', () => D.download('wooridoori_mcp_tools.json', JSON.stringify(D.mcpManifest(), null, 2), 'application/json'));
         $('[data-kbx]').addEventListener('click', () => { try { const s = D.exportKbSnapshot(); D.download('wooridoori-kb.json', JSON.stringify(s, null, 1), 'application/json'); WD.ui.toast('문서 ' + s.documents.length + '건을 내보냈습니다. (대표 전용 폴더 제외 · 개인정보 마스킹)'); } catch (e) { WD.ui.toast(e.message, 'error'); } });
         if (WD.opct) WD.opct.renderCard($('[data-opct-slot]'));
-        if (WD.storage?.renderLine) WD.storage.renderLine($('[data-storage-slot]'));
+        if (WD.fmtx) WD.fmtx.renderSettings($('[data-fmtx-slot]')); if (WD.storage?.renderLine) WD.storage.renderLine($('[data-storage-slot]'));
         $('[data-ics]').addEventListener('click', () => { const dl = D.deadlines().filter((d) => !d.done); if (!dl.length) { WD.ui.toast('등록된 마감이 없습니다.', 'error'); return; } D.download('wooridoori_deadlines.ics', D.icsText(dl.map((d) => ({ id: d.id, title: '[서류 마감] ' + d.title, date: d.date, details: d.prompt || '' }))), 'text/calendar'); });
       },
       hn() {
