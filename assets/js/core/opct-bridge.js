@@ -11,6 +11,8 @@
  *   _sync/inbox/done/             ← 처리한 작업 파일 보관
  *   _sync/inbox/error/            ← 형식 오류 파일 + 사유(.error.txt)
  *   _sync/outbox/<작업id>.json    ← 승인/반려 결과 (학습 루프용, 결정자는 역할만)
+ *   _sync/requests/<요청id>.json  ← DMS에서 보낸 한 줄 명령 (OPCT가 감시해 우리두리 사무장이 처리)
+ *   _sync/responses/<요청id>.json → OPCT 처리 상태 (running|done|failed|need_input) · 60초마다 읽음
  *
  * 하네스: 모든 가져오기는 초안. 승인·적용은 기존 한 줄 문서 AI 흐름(applyJob)을 그대로 사용
  *         (수정 → 새 버전, 신규 → DRAFT 문서). SNS 초안은 블로그 발행 대기 목록에만 넣고 게시하지 않음.
@@ -26,7 +28,7 @@
   const supported = () => typeof window.showDirectoryPicker === 'function';
   const D = () => WD.docai;
 
-  if (WD.AUDIT_LABEL) Object.assign(WD.AUDIT_LABEL, { OPCT_SYNC_IMPORT: 'OPCT 작업 가져오기', OPCT_SYNC_EXPORT: 'OPCT 데이터 내보내기' });
+  if (WD.AUDIT_LABEL) Object.assign(WD.AUDIT_LABEL, { OPCT_SYNC_IMPORT: 'OPCT 작업 가져오기', OPCT_SYNC_EXPORT: 'OPCT 데이터 내보내기', OPCT_REQUEST: 'OPCT 명령 요청' });
 
   /* ---------------- 설정 ---------------- */
   function cfg() { try { return { auto: false, lastSync: null, lastResult: null, sig: '', ...JSON.parse(localStorage.getItem(CFG_KEY) || '{}') }; } catch (e) { return { auto: false, lastSync: null, lastResult: null, sig: '' }; } }
@@ -66,7 +68,7 @@
   const writeJson = (dir, name, obj) => writeText(dir, name, JSON.stringify(obj, null, 1));
   async function readText(fh) { const f = await fh.getFile(); return f.text(); }
   async function moveFile(fromDir, name, toDir, text) { await writeText(toDir, name, text); await fromDir.removeEntry(name); }
-  async function ensureLayout(root) { for (const p of ['_sync/kb', '_sync/inbox/done', '_sync/inbox/error', '_sync/outbox']) await dirAt(root, p, true); }
+  async function ensureLayout(root) { for (const p of ['_sync/kb', '_sync/inbox/done', '_sync/inbox/error', '_sync/outbox', '_sync/requests', '_sync/responses']) await dirAt(root, p, true); }
 
   /* ---------------- 연결 / 해제 ---------------- */
   async function connect() {
@@ -80,11 +82,12 @@
     requireTop();
     if ((await permission(h, true)) !== 'granted') throw new Error('폴더 쓰기 권한이 허용되지 않았습니다.');
     await ensureLayout(h); await saveHandle(h);
-    saveCfg({ folderName: h.name, sig: '' });
+    saveCfg({ folderName: h.name, sig: '', connected: true });
+    refreshButtons();
     WD.auditTx('OPCT_SYNC_EXPORT', { type: 'opct', name: h.name }, `OPCT 연결 폴더 연결 · "${h.name}"`);
     return h.name;
   }
-  async function disconnect() { requireTop(); stopAuto(); await clearHandle(); saveCfg({ auto: false, folderName: '', sig: '' }); WD.auditTx('OPCT_SYNC_EXPORT', { type: 'opct', name: 'disconnect' }, 'OPCT 연결 폴더 연결 해제'); }
+  async function disconnect() { requireTop(); stopAuto(); await clearHandle(); saveCfg({ auto: false, folderName: '', sig: '', connected: false }); refreshButtons(); WD.auditTx('OPCT_SYNC_EXPORT', { type: 'opct', name: 'disconnect' }, 'OPCT 연결 폴더 연결 해제'); }
   async function state() {
     const h = await loadHandle();
     const c = cfg();
@@ -260,8 +263,11 @@
       if (!h) throw new Error('연결된 폴더가 없습니다. [폴더 연결]을 먼저 눌러 주세요.');
       if ((await permission(h, !handle)) !== 'granted') throw new Error('폴더 권한이 만료되었습니다. [폴더 연결]을 다시 눌러 권한을 허용해 주세요.');
       await ensureLayout(h);
-      const out = { exported: null, imported: 0, duplicates: 0, errors: 0, sns: 0, reported: 0, errorList: [] };
+      const out = { exported: null, imported: 0, duplicates: 0, errors: 0, sns: 0, reported: 0, errorList: [], responses: 0, done: [], needInput: [] };
       const sync = await dirAt(h, '_sync');
+
+      // ⓪ OPCT 처리 상태 읽기: responses → 요청 목록 (done이면 알림 1건, 이어서 ①에서 inbox 가져오기)
+      try { Object.assign(out, await readResponses(sync, u)); } catch (e) { out.errorList.push('responses: ' + e.message); }
 
       // ① 가져오기: inbox → aiJobs (검토 필요)
       const inbox = await dirAt(sync, 'inbox'); const done = await dirAt(inbox, 'done'); const errDir = await dirAt(inbox, 'error');
@@ -314,7 +320,8 @@
         pendingOpctJobs: (WD.db.aiJobs || []).filter((j) => j.source === 'opct' && j.status === 'REVIEW_NEEDED').length,
       };
       await writeJson(sync, 'status.json', status);
-      saveCfg({ lastSync: status.lastSyncAt, lastResult: { imported: out.imported, duplicates: out.duplicates, errors: out.errors, sns: out.sns, reported: out.reported, exported: out.exported, errorList: out.errorList.slice(0, 5) } });
+      saveCfg({ lastSync: status.lastSyncAt, lastResult: { imported: out.imported, duplicates: out.duplicates, errors: out.errors, sns: out.sns, reported: out.reported, exported: out.exported, responses: out.responses, errorList: out.errorList.slice(0, 5) } });
+      if (out.responses) renderReqTable();
       return out;
     } finally { busy = false; }
   }
@@ -328,6 +335,8 @@
       const h = await loadHandle(); if (!h || (await permission(h, false)) !== 'granted') return;
       const r = await syncNow({ handle: h });
       if (r && !r.skipped && (r.imported || r.sns)) WD.ui?.toast?.(`OPCT에서 작업 ${r.imported + r.sns}건을 가져왔습니다. 한 줄 문서 AI의 [검토 필요]에서 확인하세요.`);
+      else if (r && !r.skipped && r.done?.length) WD.ui?.toast?.('OPCT 완료: ' + (r.done[0].summary || r.done[0].command || '').slice(0, 60));
+      if (r && !r.skipped && r.needInput?.length) WD.ui?.toast?.('OPCT가 질문을 보냈습니다. 자동화·연결 > OPCT 요청 현황에서 답해 주세요.', 'error');
     } catch (e) { console.warn('[opct-bridge]', e.message); }
   }
   function startAuto() { if (timer) return; timer = setInterval(tick, 60000); setTimeout(tick, 4000); }
@@ -343,6 +352,188 @@
   }
   hookDecisions();
 
+
+  /* =====================================================================
+   * DMS → OPCT 명령 (요청 큐)
+   *   send(command, {docId, attachments}) → _sync/requests/<id>.json  (status: queued)
+   *   OPCT(우리두리 사무장)가 처리 → _sync/responses/<id>.json  → 60초마다 읽어 요청 목록 갱신
+   *   요청 목록은 이 브라우저 localStorage(wd_opct_requests)에만 둠 (DMS 본 데이터 wd_db_v1은 건드리지 않음)
+   * ===================================================================== */
+  const REQ_KEY = 'wd_opct_requests';
+  const REQ_MAX = 50, CMD_MAX = 2000, ATT_MAX = 20000, ATT_DOCS = 3;
+  const RESP_STATUS = ['queued', 'running', 'done', 'failed', 'need_input'];
+  const STATUS_LABEL = { queued: '대기', running: '처리 중', done: '완료', failed: '실패', need_input: '질문 있음', error: '쓰기 실패' };
+  function requests() { try { const a = JSON.parse(localStorage.getItem(REQ_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+  function saveRequests(list) { localStorage.setItem(REQ_KEY, JSON.stringify(list.slice(0, REQ_MAX))); }
+  function patchRequest(id, p) { const list = requests(); const i = list.findIndex((r) => r.id === id); if (i < 0) return null; list[i] = { ...list[i], ...p }; saveRequests(list); return list[i]; }
+  const pad = (n) => String(n).padStart(2, '0');
+  function newReqId(d = new Date()) {
+    const r = Math.random().toString(36).slice(2, 6).padEnd(4, '0');
+    return `dms-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-${r}`;
+  }
+  /** 첨부 문서 본문: MCP 내보내기(exportKbSnapshot)와 같은 규칙 · 개인정보 마스킹 · 대표 전용 거부 */
+  function attachmentOf(docId, u) {
+    const d = WD.doc(docId);
+    if (!d) throw new Error('첨부할 문서를 찾을 수 없습니다.');
+    if (WD.folder && WD.folder(d.folderId)?.ceoOnly) throw new Error('대표 전용 폴더의 문서는 OPCT로 보낼 수 없습니다: ' + d.title);
+    if (WD.sec?.level && WD.sec.level(d, u) === 'none') throw new Error('첨부 문서에 접근 권한이 없습니다.');
+    const c = WD.latest(d.id)?.content; const dd = D();
+    let body = '';
+    if (d.kind === 'doc' && typeof c === 'string') body = dd.htmlToMarkdown(c); else if (d.kind === 'sheet') body = dd.docPlain(d, 6000);
+    else throw new Error('문서·시트만 첨부할 수 있습니다: ' + d.title);
+    return { id: d.id, title: d.title, kind: d.kind, folder: WD.folderPath ? WD.folderPath(d.folderId) : '', version: d.version || null, content: dd.maskPII(body).slice(0, ATT_MAX) };
+  }
+  async function connectedHandle(request = false) {
+    const h = await loadHandle();
+    if (!h) throw new Error('OPCT 연결 폴더가 없습니다. AI 학습 센터 > 자동화·연결에서 [폴더 연결]을 먼저 해 주세요.');
+    if ((await permission(h, request)) !== 'granted') throw new Error('폴더 권한이 만료되었습니다. 자동화·연결에서 [폴더 연결]을 다시 눌러 권한을 허용해 주세요.');
+    return h;
+  }
+  /**
+   * 한 줄 명령을 OPCT로 보냄. opts: { docId, attachments: [docId…], replyTo, answers, handle }
+   * 반환: 요청 레코드. 실제 처리는 OPCT가 켜져 있을 때 (꺼져 있으면 파일로 대기).
+   */
+  async function send(command, opts = {}) {
+    const u = requireTop();
+    const cmd = String(command || '').trim();
+    if (!cmd) throw new Error('보낼 명령을 입력해 주세요.');
+    if (cmd.length > CMD_MAX) throw new Error(`명령이 너무 깁니다 (${CMD_MAX}자 이하).`);
+    const h = opts.handle || (await connectedHandle(true));
+    const ids = [...new Set([opts.docId, ...(Array.isArray(opts.attachments) ? opts.attachments : [])].filter(Boolean))].slice(0, ATT_DOCS);
+    const attachments = ids.map((id) => attachmentOf(id, u)); // 대표 전용·권한 없음이면 여기서 거부 (파일 안 씀)
+    const main = opts.docId ? attachments.find((a) => a.id === opts.docId) : null;
+    const now = new Date();
+    const req = {
+      v: 1, id: newReqId(now), command: cmd, docId: main?.id || null, docTitle: main?.title || null,
+      from: u.role, createdAt: now.toISOString(), status: 'queued',
+      ...(main ? { content: main.content } : {}),
+      ...(attachments.length ? { attachments } : {}),
+      ...(opts.replyTo ? { replyTo: String(opts.replyTo), answers: Array.isArray(opts.answers) ? opts.answers.map(String).slice(0, 10) : [] } : {}),
+      source: 'wooridoori-dms', responseFile: '_sync/responses/<id>.json', inboxDir: '_sync/inbox',
+    };
+    req.responseFile = '_sync/responses/' + req.id + '.json';
+    const dir = await dirAt(h, '_sync/requests');
+    await writeJson(dir, req.id + '.json', req);
+    const list = requests();
+    list.unshift({ id: req.id, command: cmd.slice(0, 300), docId: req.docId, docTitle: req.docTitle, createdAt: req.createdAt, status: 'queued', summary: '', questions: [], files: [], inboxIds: [], finishedAt: null, replyTo: req.replyTo || null, notified: false });
+    saveRequests(list);
+    WD.auditTx('OPCT_REQUEST', { type: 'opct', id: req.id, name: req.docTitle || '' }, `OPCT 명령 요청 · "${cmd.slice(0, 80)}"${attachments.length ? ' · 첨부 ' + attachments.length + '건(마스킹)' : ''}${req.replyTo ? ' · 답변(' + req.replyTo + ')' : ''}`);
+    renderReqTable();
+    return list[0];
+  }
+  function cleanResp(r) {
+    const arr = (x, n, m = 300) => (Array.isArray(x) ? x.slice(0, n).map((v) => String(typeof v === 'object' && v ? v.path || v.name || v.id || JSON.stringify(v) : v).slice(0, m)) : []);
+    return { status: RESP_STATUS.includes(r.status) ? r.status : 'running', summary: String(r.summary || '').slice(0, 1000), questions: arr(r.questions, 10, 500), files: arr(r.files, 20), inboxIds: arr(r.inboxIds, 20, 120), finishedAt: r.finishedAt ? String(r.finishedAt).slice(0, 40) : null };
+  }
+  /** _sync/responses/*.json 읽기 → 요청 목록 상태 갱신. done 알림은 요청당 1번 */
+  async function readResponses(sync, u) {
+    const dir = await dirAt(sync, 'responses');
+    const res = { responses: 0, done: [], needInput: [] };
+    const list = requests(); let changed = false;
+    for await (const [name, fh] of dir.entries()) {
+      if (fh.kind !== 'file' || !/\.json$/i.test(name)) continue;
+      let r; try { r = JSON.parse(await readText(fh)); } catch (e) { continue; }
+      if (!r || typeof r.id !== 'string' || !/^[\w.-]{1,80}$/.test(r.id)) continue;
+      const c = cleanResp(r);
+      let i = list.findIndex((x) => x.id === r.id);
+      if (i < 0) { list.unshift({ id: r.id, command: String(r.command || '(다른 기기에서 보낸 요청)').slice(0, 300), docId: null, docTitle: null, createdAt: r.createdAt || null, status: 'queued', summary: '', questions: [], files: [], inboxIds: [], finishedAt: null, notified: false, external: true }); i = 0; }
+      const cur = list[i];
+      const sig = JSON.stringify(c);
+      if (cur.respSig === sig) continue;
+      list[i] = { ...cur, ...c, respSig: sig, updatedAt: WD.now() }; changed = true; res.responses++;
+      if (c.status === 'done' && !cur.notified) {
+        list[i].notified = WD.now();
+        res.done.push(list[i]);
+        WD.tx(() => WD.notify(u.id, { title: 'OPCT 완료: ' + (c.summary || list[i].command).slice(0, 80), body: (c.inboxIds.length ? '초안 ' + c.inboxIds.length + '건이 [검토 필요]로 들어옵니다. ' : '') + (c.files.length ? '파일: ' + c.files.slice(0, 3).join(', ') : ''), link: '#/ai?tab=docai', type: 'INFO' }));
+      }
+      if (c.status === 'need_input' && cur.status !== 'need_input') res.needInput.push(list[i]);
+    }
+    if (changed) saveRequests(list);
+    return res;
+  }
+  /** need_input 질문에 답 → 새 요청(replyTo)으로 보냄 */
+  async function answer(id, text) {
+    const r = requests().find((x) => x.id === id); if (!r) throw new Error('요청을 찾을 수 없습니다.');
+    const t = String(text || '').trim(); if (!t) throw new Error('답을 입력해 주세요.');
+    const q = (r.questions || []).join(' / ');
+    const out = await send(`[답변 · ${id}] ${t}${q ? '\n(질문: ' + q.slice(0, 500) + ')' : ''}`, { docId: r.docId || null, replyTo: id, answers: [t] });
+    patchRequest(id, { answeredBy: out.id, answeredAt: WD.now() });
+    renderReqTable();
+    return out;
+  }
+
+  /* ---------------- [🖥 OPCT로 실행] 버튼 (한 줄 문서 AI · AI 채팅 입력 옆) ---------------- */
+  const canShowBtn = () => { try { return supported() && !!cfg().connected && WD.isTop(WD.auth.currentRaw()); } catch (e) { return false; } };
+  function docIdFromDai(form) {
+    const sel = form?.querySelector('select[name="target"]')?.value; if (sel) return sel;
+    const text = form?.querySelector('textarea[name="prompt"]')?.value || '';
+    const m = /@\[([^\]]+)\]/.exec(text); if (!m) return null;
+    const vis = WD.api?.documents?.visible ? WD.api.documents.visible() : [];
+    return vis.find((d) => d.title === m[1])?.id || null;
+  }
+  function makeBtn(kind) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'btn ' + (kind === 'dai' ? 'lg' : '') + ' ghost'; b.dataset.opctRun = kind;
+    b.title = '입력한 한 줄을 PC의 OPCT(우리두리 사무장)에게 보냅니다. 결과는 [검토 필요] 초안으로 돌아옵니다.';
+    b.textContent = '🖥 OPCT로 실행';
+    b.addEventListener('click', async () => {
+      const isDai = kind === 'dai';
+      const form = isDai ? b.closest('form') : null;
+      const ta = isDai ? form?.querySelector('textarea[name="prompt"]') : document.getElementById('ai-chat-input');
+      const text = (ta?.value || '').trim();
+      if (!text) { WD.ui.toast('먼저 한 줄 명령을 입력해 주세요.', 'error'); ta?.focus(); return; }
+      b.disabled = true;
+      try {
+        const r = await send(text, { docId: isDai ? docIdFromDai(form) : null });
+        if (ta) ta.value = '';
+        WD.ui.toast('OPCT로 보냈습니다 (' + r.id + '). OPCT가 꺼져 있으면 켜질 때 처리됩니다.');
+      } catch (e) { if (e.name !== 'AbortError') WD.ui.toast(e.message, 'error'); }
+      b.disabled = false;
+    });
+    return b;
+  }
+  function refreshButtons() {
+    if (typeof document === 'undefined') return;
+    const show = canShowBtn();
+    for (const [sel, kind] of [['[data-dai-go]', 'dai'], ['#ai-chat-send', 'chat']]) {
+      document.querySelectorAll(sel).forEach((go) => {
+        const ex = go.parentElement?.querySelector(':scope > [data-opct-run]');
+        if (show && !ex) go.insertAdjacentElement('afterend', makeBtn(kind));
+        else if (!show && ex) ex.remove();
+      });
+    }
+  }
+  if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
+    let pend = false;
+    const mo = new MutationObserver(() => { if (pend) return; pend = true; requestAnimationFrame(() => { pend = false; refreshButtons(); }); });
+    const start = () => { mo.observe(document.body, { childList: true, subtree: true }); refreshButtons(); };
+    if (document.body) start(); else document.addEventListener('DOMContentLoaded', start);
+  }
+  // 예전 버전에서 연결한 경우 connected 표시 보정
+  loadHandle().then((h) => { if (!!h !== !!cfg().connected) { saveCfg({ connected: !!h }); refreshButtons(); } }).catch(() => {});
+
+  /* ---------------- OPCT 요청 현황 표 ---------------- */
+  let reqEl = null;
+  function renderReqTable(el) {
+    if (el) reqEl = el; el = reqEl;
+    if (!el || !el.isConnected) return;
+    const esc = WD.esc; const list = requests().slice(0, 20);
+    const tag = (s) => '<span class="tag ' + (s === 'done' ? 'ok' : s === 'running' ? 'info' : s === 'failed' || s === 'error' ? 'danger' : s === 'need_input' ? 'warn' : '') + '">' + (STATUS_LABEL[s] || esc(s)) + '</span>';
+    el.innerHTML = '<div class="card mt-s" data-opct-req><h4>OPCT 요청 현황 <small class="muted">(최근 20건)</small></h4>' +
+      '<p class="tiny muted">한 줄 문서 AI·AI 채팅의 <b>[🖥 OPCT로 실행]</b>으로 보낸 명령입니다. OPCT가 꺼져 있으면 요청은 폴더에 <b>대기</b>했다가 켜지면 처리됩니다. 결과 초안은 [검토 필요]로 들어오며, 승인 전에는 문서함에 반영되지 않습니다.</p>' +
+      (list.length ? '<table class="tbl"><thead><tr><th>시각</th><th>명령</th><th>상태</th><th>요약</th><th></th></tr></thead><tbody>' + list.map((r) =>
+        '<tr><td class="tiny">' + (r.createdAt ? WD.fmtDT(r.createdAt) : '-') + '</td><td class="tiny">' + esc(r.command.length > 60 ? r.command.slice(0, 60) + '…' : r.command) + (r.docTitle ? '<br><small class="muted">📎 ' + esc(r.docTitle) + '</small>' : '') + '</td><td>' + tag(r.status) + '</td><td class="tiny">' + esc(r.summary || '') +
+        (r.status === 'need_input' && r.questions?.length ? '<br><b>질문</b>: ' + r.questions.map(esc).join('<br>') : '') + '</td><td>' +
+        (r.status === 'need_input' && !r.answeredBy ? '<button type="button" class="btn sm primary" data-opct-ans="' + esc(r.id) + '">답하기</button>' : r.answeredBy ? '<small class="muted">답변 보냄</small>' : '') + '</td></tr>').join('') + '</tbody></table>'
+        : '<p class="tiny muted">아직 보낸 요청이 없습니다.</p>') + '</div>';
+    el.querySelectorAll('[data-opct-ans]').forEach((b) => b.addEventListener('click', async () => {
+      const r = requests().find((x) => x.id === b.dataset.opctAns); if (!r) return;
+      const t = await WD.ui.prompt('OPCT 질문에 답하기', (r.questions || []).join(' / ') || '답변', { textarea: true });
+      if (t == null) return;
+      try { const o = await answer(r.id, t); WD.ui.toast('답을 보냈습니다 (' + o.id + ').'); } catch (e) { WD.ui.toast(e.message, 'error'); }
+    }));
+  }
+
   /* ---------------- UI 카드 (AI 학습 센터 → 자동화·연결) ---------------- */
   async function renderCard(el) {
     if (!el) return;
@@ -356,14 +547,16 @@
       '<p class="tiny muted">PC 폴더(예: <b>문서\\우리두리-AI</b>)를 연결하면 <code>_sync/</code> 아래로 지식 베이스를 내보내고(개인정보 마스킹 · 대표 전용 제외), OPCT·MCP가 넣은 작업 파일(<code>_sync/inbox</code>)을 <b>검토 필요</b> 초안으로 가져옵니다. 승인 전에는 문서함에 아무것도 반영되지 않으며, 승인·반려 결과는 <code>_sync/outbox</code>에 남깁니다.</p>' +
       (s.supported ? '' : '<div class="alert-info slim">' + I('warn', 'xs') + ' 이 브라우저는 폴더 연결을 지원하지 않습니다. PC의 <b>크롬 또는 엣지</b>에서 열어 주세요.</div>') +
       '<dl class="kv"><dt>상태</dt><dd>' + permTag + (s.name ? ' <b>' + esc(s.name) + '</b>' : '') + '</dd>' +
-      '<dt>마지막 동기화</dt><dd>' + (s.lastSync ? WD.fmtDT(s.lastSync) : '-') + (lr ? ' · 가져옴 ' + lr.imported + ' · SNS 초안 ' + (lr.sns || 0) + ' · 결과 보고 ' + lr.reported + ' · 오류 ' + lr.errors + (lr.exported != null ? ' · 문서 ' + lr.exported + '건 내보냄' : '') : '') + '</dd>' +
+      '<dt>마지막 동기화</dt><dd>' + (s.lastSync ? WD.fmtDT(s.lastSync) : '-') + (lr ? ' · 응답 ' + (lr.responses || 0) + ' · 가져옴 ' + lr.imported + ' · SNS 초안 ' + (lr.sns || 0) + ' · 결과 보고 ' + lr.reported + ' · 오류 ' + lr.errors + (lr.exported != null ? ' · 문서 ' + lr.exported + '건 내보냄' : '') : '') + '</dd>' +
       (lr && lr.errorList?.length ? '<dt>오류</dt><dd class="tiny">' + lr.errorList.map(esc).join('<br>') + '</dd>' : '') + '</dl>' +
       '<div class="row gap-s wrap mt-s">' +
       '<button type="button" class="btn sm primary" data-opct-connect ' + (s.supported ? '' : 'disabled') + '>' + (s.connected ? '폴더 다시 연결' : '폴더 연결') + '</button>' +
       '<button type="button" class="btn sm" data-opct-sync ' + (s.connected ? '' : 'disabled') + '>지금 동기화</button>' +
       '<label class="row gap-s center tiny"><input type="checkbox" data-opct-auto ' + (s.auto ? 'checked' : '') + ' ' + (s.connected ? '' : 'disabled') + '> 자동 동기화 (열려 있는 동안 60초마다)</label>' +
       (s.connected ? '<button type="button" class="btn sm ghost" data-opct-off>연결 해제</button>' : '') + '</div>' +
-      '<p class="tiny muted mt-s">작업 파일 형식·보안 규칙: <code>docs/OPCT-BRIDGE.md</code> · MCP 쓰기 도구: <code>node server/mcp/wooridoori-mcp.mjs --sync "폴더"</code></p></div>';
+      '<p class="tiny muted mt-s">한 줄 문서 AI·AI 채팅의 <b>[🖥 OPCT로 실행]</b>은 <code>_sync/requests</code>에 명령을 남깁니다. <b>OPCT가 꺼져 있으면 요청은 대기했다가 켜지면 처리됩니다.</b></p>' +
+      '<p class="tiny muted mt-s">작업 파일 형식·보안 규칙: <code>docs/OPCT-BRIDGE.md</code> · MCP 쓰기 도구: <code>node server/mcp/wooridoori-mcp.mjs --sync "폴더"</code></p></div><div data-opct-req-slot></div>';
+    renderReqTable(el.querySelector('[data-opct-req-slot]'));
     const q = (sel) => el.querySelector(sel);
     q('[data-opct-connect]')?.addEventListener('click', async () => { try { const n = await connect(); WD.ui.toast('"' + n + '" 폴더를 연결했습니다.'); await syncNow({ force: true }); } catch (e) { if (e.name !== 'AbortError') WD.ui.toast(e.message, 'error'); } renderCard(el); });
     q('[data-opct-sync]')?.addEventListener('click', async (ev) => { ev.currentTarget.disabled = true; try { const r = await syncNow({ force: true }); if (r.skipped) WD.ui.toast('이미 동기화 중입니다.'); else WD.ui.toast(`동기화 완료 · 가져옴 ${r.imported} · SNS 초안 ${r.sns} · 결과 보고 ${r.reported} · 오류 ${r.errors}`); } catch (e) { WD.ui.toast(e.message, 'error'); } renderCard(el); });
@@ -371,5 +564,5 @@
     q('[data-opct-off]')?.addEventListener('click', async () => { try { await disconnect(); WD.ui.toast('연결을 해제했습니다. (폴더의 파일은 그대로 남습니다)'); } catch (e) { WD.ui.toast(e.message, 'error'); } renderCard(el); });
   }
 
-  WD.opct = { supported, state, connect, attach, disconnect, syncNow, setAuto, renderCard, importTask, validate, mdToHtml, cfg, TYPES };
+  WD.opct = { supported, state, connect, attach, disconnect, syncNow, setAuto, renderCard, importTask, validate, mdToHtml, cfg, TYPES, send, answer, requests, readResponses, renderReqTable, refreshButtons, STATUS_LABEL };
 })();
