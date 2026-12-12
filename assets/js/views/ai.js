@@ -88,9 +88,13 @@
             <button type="button" class="chip" data-qprompt="다음 달 방과후 교육 프로그램 운영 계획을 단계별로 기획해 줘.">프로그램 기획 (사고 모드)</button>
             <button type="button" class="chip" data-qprompt="학부모님께 보낼 동절기 수업 안내문 문구를 정중하게 작성해 줘.">안내문 초안</button>
             <button type="button" class="chip" data-qprompt="정산서 금액 합계·날짜·필수 항목 검토해 줘">정산서 검토 (한 줄 문서 AI)</button>
+            <button type="button" class="chip" data-link-chip>링크 분석 문서화</button>
           </div>
+          <div class="ai-attach-strip" id="ai-attach-strip" style="display:none;gap:6px;flex-wrap:wrap;margin:6px 0"></div>
           <form class="ai-composer" id="ai-chat-form">
-            <textarea id="ai-chat-input" rows="2" placeholder="질문이나 업무 지시를 입력하세요… (Shift+Enter 줄바꿈, Enter 전송)"></textarea>
+            <button type="button" class="btn ghost" id="ai-attach-btn" title="칡처 이미지 첨부 (붙여넣기·끌어놓기도 됩니다)" aria-label="이미지 첨부">${I('image') || '🖼'} 이미지</button>
+            <input type="file" id="ai-attach-input" accept="image/*" multiple hidden>
+            <textarea id="ai-chat-input" rows="2" placeholder="질문이나 업무 지시를 입력하세요… 링크를 붙이면 분석해 보고서로 만들어 드려요. 캡처 이미지는 붙여넣기(Ctrl+V)·끌어놓기 (Shift+Enter 줄바꿈, Enter 전송)"></textarea>
             <button type="submit" class="btn primary" id="ai-chat-send">${I('send')} 전송</button>
           </form>
         </div>
@@ -214,9 +218,11 @@
       }
       logEl.innerHTML = messages.map((m, idx) => `
         <div class="ai-msg ${m.role === 'user' ? 'user' : 'bot'}">
-          <div class="ai-msg-meta"><b>${m.role === 'user' ? esc(u.name) : '우리두리 AI'}</b>${m.model ? `<span class="tag">${esc(m.model)}</span>` : ''}</div>
+          <div class="ai-msg-meta"><b>${m.role === 'user' ? esc(u.name) : '우리두리 AI'}</b>${m.linkReport ? '<span class="tag">링크 분석</span>' : ''}${m.model ? `<span class="tag">${esc(m.model)}</span>` : ''}</div>
           ${m.thoughts ? `<details class="ai-think"><summary>사고 과정 보기 (Thinking)</summary><div class="ai-think-body">${formatMdLight(m.thoughts)}</div></details>` : ''}
-          <div class="ai-msg-body">${formatMdLight(m.text)}</div>
+          ${m.thumbs?.length ? `<div class="row gap-s wrap mb-s">${m.thumbs.map((t) => `<img src="${esc(t)}" alt="첨부 이미지" style="width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--line2)">`).join('')}</div>` : (m.imgCount ? `<p class="tiny muted">첨부 이미지 ${m.imgCount}장</p>` : '')}
+          <div class="ai-msg-body">${m.linkReport && WD.linkreader ? `<div class="link-report">${WD.linkreader.toHtml(m.text)}</div>` : formatMdLight(m.text)}</div>
+          ${m.linkReport?.needLoginNoImg ? `<div class="alert alert-info slim mt-s">${I('info')}<span>로그인해야 보이는 수치(조회·도달·참여 등)는 화면 <b>캡처 이미지를 붙여 주세요</b>. 같은 링크와 함께 보내면 표로 정리해 드려요.</span><button type="button" class="btn sm ghost" data-attach-for="${idx}">이미지 첨부</button></div>` : ''}
           ${m.sns ? `<div class="ai-res mt-s">
             ${m.sns.instagram?.caption ? `<div class="ai-row"><div><b>인스타그램 초안</b><p class="tiny mt-xs pre">${esc(m.sns.instagram.caption)}\n${esc((m.sns.instagram.hashtags || []).join(' '))}</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-pub="${idx}:instagram">${I('send', 'xs')} 인스타 자동 업로드</button><button type="button" class="btn sm ghost" data-chat-copy-ig="${idx}">복사</button></div></div>` : ''}
             ${m.sns.blog?.title ? `<div class="ai-row"><div><b>블로그 초안: ${esc(m.sns.blog.title)}</b><p class="tiny muted mt-xs">${esc(m.sns.blog.summary || '')}</p></div><div class="row gap-s wrap"><button type="button" class="btn sm primary" data-chat-pub="${idx}:blog">${I('send', 'xs')} 블로그 자동 업로드</button><button type="button" class="btn sm ghost" data-chat-copy-bl="${idx}">복사</button><a class="btn sm ghost" href="https://blog.naver.com/wooriduri1004" target="_blank" rel="noopener noreferrer">블로그 열기</a></div></div>` : ''}
@@ -287,8 +293,30 @@
         await copyText(msg.text);
         WD.ui.toast('답변을 복사했습니다.');
       }));
+      logEl.querySelectorAll('[data-attach-for]').forEach((b) => b.addEventListener('click', () => {
+        const lr = messages[+b.dataset.attachFor]?.linkReport;
+        if (lr?.links?.length && !chatInput.value.trim()) chatInput.value = lr.links.map((l) => l.url).join('\n') + '\n캡처 수치까지 넣어 다시 분석해 줘';
+        attachInput.click();
+      }));
       logEl.querySelectorAll('[data-save-msg]').forEach((b) => b.addEventListener('click', () => {
         const msg = messages[+b.dataset.saveMsg];
+        if (msg.linkReport && WD.linkreader) {
+          const lr = msg.linkReport;
+          const srcs = (lr.links || []).map((l) => l.url);
+          const d = WD.wf.createDoc({
+            title: `링크 분석 보고서 - ${lr.title || WD.ymd()}`.slice(0, 120),
+            kind: 'doc',
+            folderId: writable[0].id,
+            content: WD.linkreader.toHtml(msg.text, { forDoc: true }),
+            docDate: WD.ymd(),
+            memo: `${lr.oneLine || ''}${srcs.length ? ' · 출처: ' + srcs.join(' ') : ''}`.slice(0, 300),
+            tags: ['우리두리AI', '링크분석', '보고서', ...[...new Set((lr.links || []).map((l) => l.host).filter(Boolean))].slice(0, 3)],
+            note: '우리두리 AI 링크 분석 보고서 (서식 카드·보고서 양식 적용, 내보내기는 문서 화면에서 PDF·HWPX·DOCX)',
+          });
+          WD.ui.toast('링크 분석 보고서를 문서함에 저장했습니다.');
+          WD.app.go(`#/doc/${d.id}`);
+          return;
+        }
         const html = msg.text.split(/\n+/).map((p) => `<p>${esc(p)}</p>`).join('');
         const d = WD.wf.createDoc({
           title: `AI 답변 정리 ${WD.ymd()}`,
@@ -306,11 +334,69 @@
     };
     renderChat();
 
+    /* ---------- 캡처 이미지 첨부 (붙여넣기·끌어놓기·파일) ---------- */
+    const attachInput = el.querySelector('#ai-attach-input');
+    const attachStrip = el.querySelector('#ai-attach-strip');
+    let pendingImgs = [];
+    const shrink = (file, max, q) => new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onerror = () => reject(new Error('이미지를 읽지 못했습니다.'));
+      fr.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('이미지 형식을 읽지 못했습니다.'));
+        img.onload = () => {
+          const s = Math.min(1, max / Math.max(img.width, img.height));
+          const c = document.createElement('canvas'); c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+          const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+          resolve(c.toDataURL('image/jpeg', q));
+        };
+        img.src = fr.result;
+      };
+      fr.readAsDataURL(file);
+    });
+    const renderAttach = () => {
+      attachStrip.style.display = pendingImgs.length ? 'flex' : 'none';
+      attachStrip.innerHTML = pendingImgs.map((p, i) => `<span style="position:relative;display:inline-block"><img src="${p.thumb}" alt="${esc(p.name)}" style="width:56px;height:56px;object-fit:cover;border-radius:8px;border:1px solid var(--line2)"><button type="button" data-rm-img="${i}" aria-label="빼기" style="position:absolute;top:-6px;right:-6px;border:0;border-radius:50%;width:20px;height:20px;background:#333;color:#fff;cursor:pointer;line-height:20px;padding:0">×</button></span>`).join('') + (pendingImgs.length ? '<span class="tiny muted" style="align-self:center">캡처는 AI가 읽고 바로 버려요(저장 안 함)</span>' : '');
+      attachStrip.querySelectorAll('[data-rm-img]').forEach((b) => b.addEventListener('click', () => { pendingImgs.splice(+b.dataset.rmImg, 1); renderAttach(); }));
+    };
+    const addImages = async (files) => {
+      const list = [...(files || [])].filter((f) => /^image\//.test(f.type));
+      if (!list.length) return false;
+      for (const f of list) {
+        if (pendingImgs.length >= 4) { WD.ui.toast('이미지는 한 번에 4장까지 보낼 수 있어요.', 'error'); break; }
+        if (f.size > 15 * 1024 * 1024) { WD.ui.toast(`${f.name || '이미지'}: 15MB보다 커서 뛴어요.`, 'error'); continue; }
+        try {
+          const full = await shrink(f, 1600, 0.85);
+          const thumb = await shrink(f, 160, 0.7);
+          pendingImgs.push({ name: f.name || '캡처.png', mime: 'image/jpeg', data: full.split(',')[1], thumb });
+        } catch (e) { WD.ui.toast(e.message, 'error'); }
+      }
+      renderAttach();
+      return true;
+    };
+    el.querySelector('#ai-attach-btn').addEventListener('click', () => attachInput.click());
+    attachInput.addEventListener('change', async () => { await addImages(attachInput.files); attachInput.value = ''; chatInput.focus(); });
+    chatInput.addEventListener('paste', async (e) => {
+      const files = [...(e.clipboardData?.items || [])].filter((it) => it.kind === 'file' && /^image\//.test(it.type)).map((it) => it.getAsFile()).filter(Boolean);
+      if (files.length) { e.preventDefault(); await addImages(files); WD.ui.toast(`이미지 ${files.length}장을 붙였어요.`); }
+    });
+    const chatCard = el.querySelector('.ai-chat-card');
+    chatCard.addEventListener('dragover', (e) => { if ([...(e.dataTransfer?.types || [])].includes('Files')) { e.preventDefault(); chatCard.style.outline = '2px dashed var(--brand, #4a7)'; } });
+    chatCard.addEventListener('dragleave', (e) => { if (e.target === chatCard) chatCard.style.outline = ''; });
+    chatCard.addEventListener('drop', async (e) => { chatCard.style.outline = ''; if (e.dataTransfer?.files?.length) { e.preventDefault(); if (!(await addImages(e.dataTransfer.files))) WD.ui.toast('이미지 파일만 끌어놓을 수 있어요.', 'error'); } });
+    el.querySelector('[data-link-chip]')?.addEventListener('click', () => {
+      chatInput.value = '링크 분석 문서화: ';
+      chatInput.focus(); chatInput.setSelectionRange(chatInput.value.length, chatInput.value.length);
+      WD.ui.toast('분석할 링크(URL)를 붙여 주세요. 여러 개면 비교표도 만들어요. 로그인해야 보이는 화면은 캡처를 함께 붙여 주세요.');
+    });
+
     const submitChat = async (overrideText = null) => {
       const text = (overrideText !== null ? overrideText : chatInput.value).trim();
-      if (!text) return;
+      const imgs = pendingImgs.slice();
+      if (!text && !imgs.length) return;
       if (overrideText === null) chatInput.value = '';
-      messages.push({ role: 'user', text });
+      pendingImgs = []; renderAttach();
+      messages.push({ role: 'user', text: text || '(캡처 이미지 분석)', ...(imgs.length ? { thumbs: imgs.map((p) => p.thumb), imgCount: imgs.length } : {}) });
       saveChat();
       renderChat();
 
@@ -324,6 +410,20 @@
       logEl.scrollTop = logEl.scrollHeight;
 
       try {
+        // 링크 분석·문서화: URL 또는 캡처 이미지가 있으면 우선 처리 (한 줄 문서 AI·SNS보다 먼저)
+        const linkUrls = WD.linkreader ? WD.linkreader.extractUrls(text) : [];
+        if (WD.linkreader && (linkUrls.length || imgs.length)) {
+          let firstAt = 0;
+          const t0l = performance.now();
+          const lr = await WD.linkreader.analyze({ text, images: imgs, thinking, onStep: (s) => { loader.innerHTML = `<div class="ai-loading">${I('refresh', 'spin')} <span>${esc(s)}</span></div>`; }, onText: (t) => {
+            if (!firstAt) firstAt = performance.now();
+            loader.innerHTML = `<div class="ai-msg-meta"><b>우리두리 AI</b><span class="tag">링크 분석 중</span></div><div class="ai-msg-body">${formatMdLight(t)}<span class="ai-caret"></span></div>`;
+            logEl.scrollTop = logEl.scrollHeight;
+          } });
+          messages.push({ role: 'model', text: lr.md, linkReport: { title: lr.title, oneLine: lr.oneLine, links: lr.links, needLoginNoImg: lr.needLoginNoImg, images: lr.images }, model: `${lr.model || ''}${lr.cached ? ' · 캐시' : ` · ${((performance.now() - t0l) / 1000).toFixed(1)}초`}` });
+          saveChat(); renderChat();
+          return;
+        }
         const isSns = /(블로그|인스타|포스팅|피드).*(작성|써|올려|업로드|만들)/.test(text);
         const isAutoDoc = !isSns && /(문서|보고서|공문|안내문|회의록|계획서|가정통신문).*(작성|만들|제작|생성)/.test(text);
         // 한 줄 문서 AI 에이전트: @문서 지정 · 문서 작성/수정/검토 요청 · 직전 초안 후속 요청 → 도구 호출(검토 필요 초안만 생성)
