@@ -145,7 +145,7 @@
     return `Gemini API 오류 (${status}): ${detail || '알 수 없는 오류'}`;
   }
 
-  async function call({ prompt = '', contents = null, systemInstruction = '', responseJson = false, thinking = false, returnMeta = false, task = 'generate', payload = null, timeoutMs = 45000, onText = null }) {
+  async function call({ prompt = '', contents = null, systemInstruction = '', responseJson = false, thinking = false, returnMeta = false, task = 'generate', payload = null, timeoutMs = 45000, onText = null, tools = null }) {
     const cfg = getConfig();
     if (cfg.mode === 'proxy' && !cfg.proxyUrl) {
       throw new GeminiConfigError('프록시 엔드포인트 URL이 설정되지 않았습니다. [API 설정]에서 주소를 입력해 주세요.');
@@ -155,9 +155,13 @@
     }
 
     const cleanKey = cfg.apiKey.replace(/^["'\s]+|["'\s]+$/g, '');
-    const reqContents = Array.isArray(contents) && contents.length
+    let reqContents = Array.isArray(contents) && contents.length
       ? contents
       : [{ role: 'user', parts: [{ text: prompt }] }];
+    // 도구(urlContext·googleSearch)와 YouTube fileData: 모델·경로가 지원하지 않으면(400) 빼고 한 번 더 시도
+    let curTools = Array.isArray(tools) && tools.length && !responseJson ? tools : null;
+    const hasFileData = () => reqContents.some((c) => (c.parts || []).some((p) => p && (p.fileData || p.file_data)));
+    const stripFileData = (cs) => cs.map((c) => ({ ...c, parts: (c.parts || []).map((p) => (p && (p.fileData || p.file_data) ? { text: `[영상 링크: ${(p.fileData || p.file_data).fileUri || (p.fileData || p.file_data).file_uri}] — 영상을 직접 열 수 없으면 제목·설명·검색 결과로 분석하고 [확인 필요] 표시` } : p)) }));
 
     const streaming = typeof onText === 'function' && cfg.mode !== 'proxy';
     const method = streaming ? ':streamGenerateContent?alt=sse' : ':generateContent';
@@ -173,6 +177,7 @@
           };
           const body = { contents: reqContents, generationConfig };
           if (systemInstruction) body.systemInstruction = { parts: [{ text: systemInstruction }] };
+          if (curTools) body.tools = curTools;
           let token = '';
           try { token = await builtinToken(); } catch (e) { const er = new Error('내장 AI 보안 확인(App Check)에 실패했습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.'); er.status = 401; throw er; }
           res = await fetch(`https://firebasevertexai.googleapis.com/v1beta/projects/${BUILTIN.firebase.projectId}/models/${encodeURIComponent(modelId)}${method}`, {
@@ -195,6 +200,7 @@
               thinking: useThinking,
               task,
               payload,
+              ...(curTools ? { tools: curTools } : {}),
             }),
           });
         } else {
@@ -206,6 +212,7 @@
           };
           const body = { contents: reqContents, generationConfig };
           if (systemInstruction) body.systemInstruction = { parts: [{ text: systemInstruction }] };
+          if (curTools) body.tools = curTools;
           res = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey },
@@ -264,6 +271,13 @@
     try {
       return await tryOnce(cfg.model, thinking);
     } catch (err) {
+      // 0) 도구·영상(fileData) 미지원(400) 또는 검색 도구 할당량 없음(429) → 검색 도구 먼저, 그다음 도구 전부 빼고 재시도
+      for (let k = 0; k < 2 && (err.status === 400 || err.status === 429) && (curTools || (err.status === 400 && hasFileData())); k++) {
+        const noSearch = (curTools || []).filter((t) => !t.googleSearch && !t.google_search);
+        curTools = curTools && noSearch.length && noSearch.length < curTools.length ? noSearch : null;
+        if (err.status === 400 && !curTools) reqContents = stripFileData(reqContents);
+        try { return await tryOnce(cfg.model, false); } catch (e0) { err = e0; }
+      }
       // 1) thinkingConfig 미지원 모델/400 시 thinking 끄고 재시도
       if (thinking && err.status === 400) {
         try { return await tryOnce(cfg.model, false); } catch (e2) { err = e2; }
@@ -539,6 +553,7 @@ ${sourceText}
     const systemInstruction = [
       '당신은 우리두리사회적협동조합 문서관리시스템의 자체 AI 비서 "우리두리 AI"입니다.',
       '항상 정확하고 실무에 바로 쓸 수 있는 한국어로 답변하세요. 사내 데이터가 제공된 경우 그 근거를 바탕으로 답하고, 없는 정보는 추측하지 마세요.',
+      '링크(URL)나 캡처 이미지가 주어지면 "지원하지 않습니다"라고 거절하지 말고, 제공된 링크 내용·이미지로 분석하세요. 확인하지 못한 부분만 [확인 필요]로 표시하세요.',
       thinking ? '복잡한 질문이나 기획/분석 요청에는 단계별로 논리적으로 사고한 뒤 명확한 결론과 실행 항목을 제시하세요.' : '',
       ctxText ? `\n[현재 사내 시스템 데이터]\n${ctxText}` : '',
     ].filter(Boolean).join('\n');

@@ -47,9 +47,11 @@
 
   /* ---------- 문서 종류 추정 ---------- */
   function guessKind(title, text) {
+    // 제목만으로 분명하면 제목이 우선 (본문의 흔한 조사 "을 " 때문에 계약서로 오판하던 문제)
+    if (text !== undefined && title) { const byTitle = guessKind(title); if (['보고서', '회의록', '계약서', '정산표'].includes(byTitle)) return byTitle; }
     const s = `${title || ''} ${String(text || '').slice(0, 600)}`;
     if (/정산|영수증|지출|예산|합\s*계|금액/.test(s) && /표|정산|영수증/.test(s)) return '정산표';
-    if (/계약서|계약 기간|갑\s|을\s|위촉/.test(s)) return '계약서';
+    if (/계약서|계약 기간|(^|\s)갑\s*[:：(（]|(^|\s)을\s*[:：(（]|위촉/.test(s)) return '계약서';
     if (/회의록|참석자|안건|결정 사항/.test(s)) return '회의록';
     if (/보고서|결과 보고|실적/.test(s)) return '보고서';
     if (/수신|참조|시행일자|문서번호|발신/.test(s)) return '공문';

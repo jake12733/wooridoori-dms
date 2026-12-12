@@ -472,6 +472,7 @@
       ...(main ? { content: main.content } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(opts.mode ? { mode: String(opts.mode).replace(/[^\w-]/g, '').slice(0, 20) } : {}),
+      ...(((l) => (l.length ? { links: l } : {}))((Array.isArray(opts.links) ? opts.links : (WD.linkreader ? WD.linkreader.extractUrls(cmd) : (cmd.match(/https?:\/\/[^\s<>"'`]+/g) || []))).map(String).filter((x) => /^https?:\/\//.test(x)).slice(0, 5))),
       ...(opts.replyTo ? { replyTo: String(opts.replyTo), answers: Array.isArray(opts.answers) ? opts.answers.map(String).slice(0, 10) : [] } : {}),
       source: 'wooridoori-dms', responseFile: '_sync/responses/<id>.json', inboxDir: '_sync/inbox',
     };
