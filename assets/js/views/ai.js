@@ -505,12 +505,30 @@
       if (!list.length) { bqEl.innerHTML = `<p class="muted tiny">대기 중인 블로그 원고가 없습니다. 위에서 글을 만든 뒤 [발행 대기에 저장]을 누르거나, 키워드 예약 때 같이 만들어집니다.</p>`; return; }
       bqEl.innerHTML = `<div class="tbl-scroll"><table class="tbl compact"><thead><tr><th>올릴 날</th><th>제목</th><th>상태</th><th class="r">발행 순서</th></tr></thead><tbody>${list.map((d) => `<tr class="${d.done ? 'sns-done' : ''}">
         <td class="nowrap">${d.plannedAt ? fmtAt(d.plannedAt) : '-'}</td>
-        <td><b>${esc(d.title)}</b><div class="tiny muted">${esc(d.keyword || '')}</div></td>
+        <td><b>${esc(d.title)}</b><div class="tiny muted">${esc(d.keyword || '')}${d.source === 'opct' ? ' · OPCT SNS 부서' : ''}${(d.mediaKinds || []).length ? ' · ' + esc(d.mediaKinds.map((k) => ({ reel: '릴스', video: '영상', cards: '카드뉴스', photo: '사진' }[k] || k)).join('·')) : ''}</div>${(d.media || (d.slides || []).length) ? `<div class="row gap-s wrap mt-xs">${d.media ? `<button type="button" class="btn sm ghost" data-bq-mk="photo" data-id="${d.id}">사진 만들기</button> <button type="button" class="btn sm ghost" data-bq-mk="video" data-id="${d.id}">영상 만들기</button>` : ''}${(d.slides || []).length && !d.done ? ` <button type="button" class="btn sm ghost" data-bq-ig="${d.id}">인스타 ${d.plannedAt ? '예약' : '게시'} (카드 ${d.slides.length}장)</button>` : ''}</div>` : ''}</td>
         <td class="nowrap">${d.done ? '<span class="tag ok">발행 완료</span>' : '<span class="tag">대기</span>'}</td>
         <td class="r nowrap"><button type="button" class="btn sm ghost" data-bq-title="${d.id}">① 제목 복사</button> <button type="button" class="btn sm primary" data-bq-body="${d.id}">② 본문 복사 + 글쓰기</button> <button type="button" class="btn sm ghost" data-bq-done="${d.id}">${d.done ? '되돌리기' : '발행 완료'}</button> <button type="button" class="btn sm ghost" data-bq-del="${d.id}" title="삭제" aria-label="삭제">${I('trash', 'xs')}</button></td></tr>`).join('')}</tbody></table></div>`;
       const find = (id) => S.blogDrafts.list().find((x) => x.id === id);
       bqEl.querySelectorAll('[data-bq-title]').forEach((b) => b.addEventListener('click', () => { const d = find(b.dataset.bqTitle); if (d) S.blogCopyTitle(d.title); }));
       bqEl.querySelectorAll('[data-bq-body]').forEach((b) => b.addEventListener('click', () => { const d = find(b.dataset.bqBody); if (d) S.blogCopyBodyAndOpen({ html: d.html, tags: d.tags || [] }); }));
+      bqEl.querySelectorAll('[data-bq-mk]').forEach((b) => b.addEventListener('click', () => {
+        const d = find(b.dataset.id); if (!d || !WD.media) return;
+        const opt = { topic: d.title, context: `${d.caption || ''}\n${d.title || ''}`, slides: d.slides || [], onUpdate: (mm) => S.blogDrafts.update(d.id, { media: mm }) };
+        if (b.dataset.bqMk === 'photo') WD.media.openPhotoMaker(d.media || null, opt); else WD.media.openVideoMaker(d.media || null, opt);
+      }));
+      bqEl.querySelectorAll('[data-bq-ig]').forEach((b) => b.addEventListener('click', async () => {
+        const d = find(b.dataset.bqIg); if (!d) return;
+        const at = d.plannedAt && new Date(d.plannedAt).getTime() > Date.now() + 60000 ? d.plannedAt : '';
+        const cap = [d.caption || d.title, (d.hashtags || []).map((h) => (String(h).startsWith('#') ? h : '#' + h)).join(' ')].filter(Boolean).join('\n\n');
+        if (!(await WD.ui.confirm(at ? '인스타 예약' : '인스타 게시', `카드 ${d.slides.length}장과 본문을 ${at ? fmtAt(at) + '에 예약 게시' : '지금 바로 게시'}합니다. 대표 승인을 받으셨나요?`, { okText: at ? '예약하기' : '지금 올리기' }))) return;
+        b.disabled = true;
+        try {
+          const cards = await S.renderCards(d.slides);
+          if (at) await S.schedule({ at, caption: cap, cards, keyword: d.title }); else await S.publishNow({ caption: cap, cards, keyword: d.title });
+          S.blogDrafts.update(d.id, { igQueuedAt: new Date().toISOString() });
+          WD.ui.toast(at ? '인스타 예약에 넣었습니다.' : '인스타에 게시했습니다.'); loadQueue(); renderBlogQ();
+        } catch (e) { WD.ui.toast(e.message, 'error', 7000); b.disabled = false; }
+      }));
       bqEl.querySelectorAll('[data-bq-done]').forEach((b) => b.addEventListener('click', () => { const d = find(b.dataset.bqDone); if (d) { S.blogDrafts.update(d.id, { done: !d.done, doneAt: d.done ? '' : new Date().toISOString() }); renderBlogQ(); } }));
       bqEl.querySelectorAll('[data-bq-del]').forEach((b) => b.addEventListener('click', async () => {
         if (!(await WD.ui.confirm('원고 삭제', '이 블로그 원고를 발행 대기 목록에서 지울까요?', { danger: true, okText: '삭제' }))) return;
