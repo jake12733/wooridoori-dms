@@ -194,6 +194,8 @@
 
   /* ---------------- 작업 파일 → AI 작업(검토 필요) ---------------- */
   async function importTask(raw, fileName, u) {
+    // AI 비서 브리핑(type "brief") → 작업 보드 (docs/AI-SECRETARY.md). 검토 필요 목록에는 넣지 않음
+    if (raw && raw.type === 'brief') { if (!WD.secretary?.ingest) throw new Error('AI 비서 모듈이 없습니다.'); return WD.secretary.ingest(raw, u); }
     const t = validate(raw);
     const d = D();
     const dup = (WD.db.aiJobs || []).find((j) => j.source === 'opct' && j.opctId === t.id);
@@ -307,7 +309,7 @@
         try {
           text = await readText(fh);
           const r = await importTask(JSON.parse(text), name, u);
-          if (r.dup) out.duplicates++; else if (r.sns) { out.sns++; sns.push({ name, r }); } else out.imported++;
+          if (r.dup) out.duplicates++; else if (r.brief) out.briefs = (out.briefs || 0) + 1; else if (r.sns) { out.sns++; sns.push({ name, r }); } else out.imported++;
           await moveFile(inbox, name, done, text);
           if (r.sns) { try { const t = JSON.parse(text); await writeJson(await dirAt(sync, 'outbox'), safeName(t.id) + '.json', { v: 1, id: t.id, type: 'sns_draft', title: t.title, status: 'QUEUED', note: r.outbox.note, decidedBy: null, decidedAt: WD.now(), rejectReason: '' }); } catch (e) { /* noop */ } }
         } catch (e) {
@@ -364,6 +366,7 @@
       const h = await loadHandle(); if (!h || (await permission(h, false)) !== 'granted') return;
       const r = await syncNow({ handle: h });
       if (r && !r.skipped && (r.imported || r.sns)) WD.ui?.toast?.(`OPCT에서 작업 ${r.imported + r.sns}건을 가져왔습니다. 한 줄 문서 AI의 [검토 필요]에서 확인하세요.`);
+      else if (r && !r.skipped && r.briefs) WD.ui?.toast?.(`AI 비서 브리핑 ${r.briefs}건이 도착했습니다. [AI 비서]에서 확인하세요.`);
       else if (r && !r.skipped && r.done?.length) WD.ui?.toast?.('OPCT 완료: ' + (r.done[0].summary || r.done[0].command || '').slice(0, 60));
       if (r && !r.skipped && r.needInput?.length) WD.ui?.toast?.('OPCT가 질문을 보냈습니다. 자동화·연결 > OPCT 요청 현황에서 답해 주세요.', 'error');
     } catch (e) { console.warn('[opct-bridge]', e.message); }
@@ -468,6 +471,7 @@
       from: u.role, createdAt: now.toISOString(), status: 'queued', ...(((f) => (f ? { format: f } : {}))(['pdf', 'hwpx', 'docx', 'xlsx', 'gsheet'].includes(opts.format) ? opts.format : WD.fmtx?.detect?.(cmd) || null)),
       ...(main ? { content: main.content } : {}),
       ...(attachments.length ? { attachments } : {}),
+      ...(opts.mode ? { mode: String(opts.mode).replace(/[^\w-]/g, '').slice(0, 20) } : {}),
       ...(opts.replyTo ? { replyTo: String(opts.replyTo), answers: Array.isArray(opts.answers) ? opts.answers.map(String).slice(0, 10) : [] } : {}),
       source: 'wooridoori-dms', responseFile: '_sync/responses/<id>.json', inboxDir: '_sync/inbox',
     };
@@ -598,6 +602,7 @@
         try {
           const r = await importTask(raw, 'server:' + safeName(id) + '.json', u);
           if (r.dup) out.duplicates++;
+          else if (r.brief) out.briefs = (out.briefs || 0) + 1;
           else if (r.sns) { out.sns++; outItems.push({ v: 1, id, type: 'sns_draft', title: raw.title || '', status: 'QUEUED', note: r.outbox?.note || '', decidedBy: null, decidedAt: WD.now(), rejectReason: '' }); }
           else out.imported++;
         } catch (e) {
