@@ -1,0 +1,100 @@
+# OPCT 연결 폴더 (데이터 다리)
+
+DMS는 서버 없는 정적 사이트라 데이터가 **이 브라우저**(localStorage `wd_db_v1`, IndexedDB `wd_files_v1`)에만 있습니다.
+그래서 바깥 AI(OPCT 에이전트, Claude Desktop 등 MCP 클라이언트)는 DMS를 직접 읽거나 쓸 수 없습니다.
+**OPCT 연결 폴더**는 PC 폴더 하나를 사이에 두고 주고받는 "다리"입니다.
+
+```
+DMS(브라우저) ──내보내기──▶ _sync/kb/wooridoori-kb.json ──▶ OPCT · MCP 서버(읽기)
+DMS(브라우저) ◀─가져오기── _sync/inbox/*.json ◀────────── OPCT · MCP 쓰기 도구(초안 제안)
+DMS(브라우저) ──결과 보고─▶ _sync/outbox/<작업id>.json ──▶ OPCT(학습 루프: 승인/반려 사유)
+```
+
+## 사용법
+1. PC의 **크롬 또는 엣지**로 DMS에 대표·관리자 계정으로 로그인합니다. (사파리·파이어폭스·모바일은 폴더 연결 미지원)
+2. AI → 한 줄 문서 AI → **AI 학습 센터** → **자동화·연결** → **OPCT 연결 폴더** 카드에서 [폴더 연결]을 누르고 `문서\우리두리-AI` 폴더를 고릅니다. 브라우저가 "파일 편집 허용"을 물으면 허용합니다.
+3. [지금 동기화] 또는 **자동 동기화**(DMS 창이 열려 있는 동안 60초마다 + 접속 시)를 켭니다.
+4. OPCT/MCP가 넣은 작업은 한 줄 문서 AI의 **검토 필요** 목록에 "OPCT (외부 AI 초안)"으로 나타납니다. 결과·변경점·검토 리포트를 확인하고 승인하거나 반려합니다.
+   - 수정(`edit`) 승인 → 원본은 보존되고 **새 버전**으로 저장 (되돌리기 가능)
+   - 신규(`create`, `receipt_rows`) 승인 → 고른 폴더에 **DRAFT 문서**로 등록
+   - SNS 초안(`sns_draft`) → SNS 화면 **블로그 발행 대기 목록**에만 들어감 (자동 게시 없음)
+5. 승인·반려 직후(또는 다음 동기화 때) `_sync/outbox/<작업id>.json`에 결과가 기록됩니다.
+
+브라우저를 다시 열면 보안상 폴더 권한이 풀릴 수 있습니다. 카드에 "권한 다시 허용 필요"가 보이면 [폴더 다시 연결]을 누르세요.
+
+## 폴더 구조
+| 경로 | 쓰는 쪽 | 내용 |
+|---|---|---|
+| `_sync/kb/wooridoori-kb.json` | DMS | 지식 베이스 스냅샷 (MCP용 데이터 내보내기와 같은 형식 `wooridoori-kb/1`) — 최신 본문만, 주민번호·카드번호 마스킹, **대표 전용 폴더 제외**. 데이터가 바뀌었을 때만 다시 씀 |
+| `_sync/status.json` | DMS | 마지막 동기화 시각, 가져옴·오류·결과 보고 건수, 대기 중인 OPCT 작업 수 |
+| `_sync/inbox/*.json` | OPCT · MCP | 작업 파일 (아래 스키마). 한 번에 최대 50개 처리 |
+| `_sync/inbox/done/` | DMS | 처리한 작업 파일 보관 (원본은 inbox에서 삭제) |
+| `_sync/inbox/error/` | DMS | 형식 오류 파일 + `<파일명>.error.txt`(사유) |
+| `_sync/outbox/<작업id>.json` | DMS | 승인/반려 결과 |
+
+## 작업 파일 스키마 v1
+```json
+{
+  "v": 1,
+  "id": "opct_20261212_0001",
+  "type": "create",
+  "title": "12월 정기수업 결과보고서",
+  "folder": "수업·운영",
+  "kind": "doc",
+  "content": "# 결과보고\n\n- 참여 12명",
+  "targetDocId": null,
+  "instruction": "12월 정기수업 결과보고 초안",
+  "source": "opct",
+  "createdAt": "2026-12-12T09:00:00+09:00"
+}
+```
+| 필드 | 필수 | 설명 |
+|---|---|---|
+| `v` | ✔ | 항상 `1` |
+| `id` | ✔ | 영문·숫자·`_.-` 1~80자. 같은 id는 한 번만 가져옴(중복 무시) |
+| `type` | ✔ | `create`(새 문서) · `edit`(기존 문서 수정안) · `receipt_rows`(영수증 행) · `sns_draft`(SNS 초안) |
+| `title` | create·receipt·sns | 120자 이하 |
+| `folder` | | DMS 폴더 이름 또는 경로(예: `회계·정산`). 쓰기 권한 없는/없는 폴더면 승인할 때 고름 |
+| `kind` | | `doc`(기본) 또는 `sheet`. `receipt_rows`는 항상 sheet, `sns_draft`는 doc |
+| `content` | ✔ | doc = **마크다운** 문자열(제목·목록·표·굵게 지원, HTML은 걸러짐) / sheet = **2차원 배열** (최대 3000행 × 60열) |
+| `targetDocId` | edit ✔ | 수정할 문서 id(`wooridoori-kb.json`의 documents[].id). `receipt_rows`에 넣으면 그 시트 끝에 행을 덧붙인 수정안 |
+| `instruction` | | 무엇을 왜 했는지 한 줄 (검토 화면·감사 로그에 표시) |
+| `tags` | | sns_draft 해시태그 배열 |
+| `source` | | `"opct"` |
+| `createdAt` | | ISO 시각 |
+
+`edit`의 content는 **수정된 전체 본문**입니다(부분 패치 아님). 시트 수정은 첫 번째 시트만 바꾸고 나머지 시트는 보존합니다. 파일·한글(HWP) 문서는 수정 대상이 될 수 없으니 `create`로 보내세요.
+
+## 결과 파일 (outbox)
+```json
+{ "v": 1, "id": "opct_20261212_0001", "type": "create", "jobId": "aij_…", "title": "…",
+  "status": "APPLIED", "decidedBy": "ceo", "decidedAt": "2026-12-12T10:00:00Z",
+  "rejectReason": "", "resultDocId": "doc_…", "resultVersion": null, "note": "새 문서 등록 → 수업·운영" }
+```
+- `status`: `APPLIED`(승인·적용) · `REJECTED`(반려) · `REVERTED`(적용 후 되돌림) · `SUPERSEDED`(이어서 수정됨) · `QUEUED`(SNS 초안이 대기 목록에 들어감)
+- `decidedBy`는 **역할만**(ceo/admin/manager/staff) 기록하고 이름·이메일은 남기지 않습니다.
+- OPCT는 `rejectReason`을 다음 초안 작성 때 반영합니다(학습 루프).
+
+## 보안·하네스
+- 폴더 연결·동기화는 **대표·관리자만** 할 수 있습니다. 직원 화면에는 카드가 보이지 않습니다.
+- 가져온 작업은 전부 **검토 필요** 초안입니다. 사람이 승인하기 전에는 문서함·원본에 아무것도 반영되지 않으며 원본을 덮어쓰지 않습니다.
+- DMS는 OPCT 초안에 **코드 검증**(합계·날짜·요일·필수 항목·개인정보)을 돌려 점수와 위험 항목을 붙입니다. AI 정성 검토 호출은 하지 않습니다(비용 0).
+- 감사 로그: 가져오기 `OPCT_SYNC_IMPORT`, 내보내기·연결·해제 `OPCT_SYNC_EXPORT`.
+- 연결 폴더에는 조합 내부 자료가 저장됩니다. 클라우드 공유 폴더·메신저에 올리지 마세요. `wooridoori-kb.json`은 마스킹되지만 이름·연락처 등은 문서 내용 그대로일 수 있습니다.
+- 마크다운 본문은 HTML로 바꾼 뒤 DMS의 `sanitizeHtml`을 통과합니다(스크립트·iframe·이미지 등 제거).
+- 블로그·인스타 **자동 게시는 하지 않습니다**. 게시·발송·결제·신고·계약은 언제나 사람이 직접 합니다.
+
+## MCP 쓰기 도구
+`server/mcp/wooridoori-mcp.mjs --sync "C:/Users/…/Documents/우리두리-AI"`로 실행하면 MCP 클라이언트가
+`create_draft_document` · `propose_edit` · `add_receipt_rows` · `create_sns_draft`로 `_sync/inbox`에 작업 파일을 만들고,
+`list_job_results`로 outbox 결과를 읽습니다. 자세히: [server/mcp/README.md](../server/mcp/README.md)
+
+## 코드
+- `assets/js/core/opct-bridge.js` — `WD.opct` (connect · attach · syncNow · setAuto · importTask · validate · mdToHtml · renderCard)
+- 화면: `assets/js/views/docai-learn.js` 자동화·연결 탭의 `[data-opct-slot]`
+- 폴더 핸들은 IndexedDB `wd_opct_bridge`, 설정은 localStorage `wd_opct_bridge_cfg`
+- 승인·반려 직후 outbox 기록을 위해 `WD.docai.applyJob/rejectJob`을 감싸 동기화를 한 번 더 실행합니다.
+
+## 테스트 (2026-12-12)
+브라우저 자동화에서는 폴더 선택 창(showDirectoryPicker)을 누를 수 없어, 같은 API를 쓰는 OPFS 디렉터리 핸들(`navigator.storage.getDirectory()`)을 `WD.opct.attach()`에 넣어 확인했습니다:
+연결 → 내보내기(kb·status) → inbox 6건(정상 4 + 깨진 JSON 1 + v2 스키마 1) → 검토 필요 3건 + SNS 초안 1건 + 오류 2건(error/로 이동, 사유 파일) → 신규 승인(DRAFT 등록) · 수정 승인(v1→v2) · 영수증 반려 → outbox 4건(APPLIED/REJECTED/QUEUED) → 같은 id 재투입 시 중복 무시. 실제 폴더 선택 창은 사람이 크롬에서 한 번 확인해야 합니다.
