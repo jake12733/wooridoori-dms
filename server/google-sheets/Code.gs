@@ -240,21 +240,23 @@ function installRelayTrigger() {
   Logger.log('relayWatchdog 5분 트리거 설치됨');
 }
 
+/** 요청 넣기(락은 호출자가 잡음) — relay_enqueue, 상담 메일 접수가 같이 씀 */
+function rEnqueue_(r, now) {
+  var id = rId_(r);
+  if (rGet_('requests', id)) return { ok: true, id: id, duplicate: true };
+  rMeta_(r).state = 'queued'; r._relay.updatedAt = now;
+  r._relay.dispatch = rDispatch_(id, false);
+  rPut_('requests', id, r); rBump_('IN');
+  return { ok: true, id: id, state: 'queued', dispatch: r._relay.dispatch };
+}
+
 function relay_(req) {
   var lock = LockService.getScriptLock();
   lock.waitLock(25000);
   try {
     var now = rNow_();
     switch (req.action) {
-      case 'relay_enqueue': {
-        var r = req.request || {};
-        var id = rId_(r);
-        if (rGet_('requests', id)) return { ok: true, id: id, duplicate: true };
-        rMeta_(r).state = 'queued'; r._relay.updatedAt = now;
-        r._relay.dispatch = rDispatch_(id, false);
-        rPut_('requests', id, r); rBump_('IN');
-        return { ok: true, id: id, state: 'queued', dispatch: r._relay.dispatch };
-      }
+      case 'relay_enqueue': return rEnqueue_(req.request || {}, now);
       case 'relay_kick': {
         return { ok: true, dispatch: rDispatch_(String(req.id || 'kick'), true) };
       }
@@ -351,9 +353,367 @@ function relay_(req) {
         var exd = rGet_(dir, rId_({ id: req.id })); if (exd) exd.file.setTrashed(true);
         return { ok: true, trashed: !!exd };
       }
-      default: return { ok: false, error: 'unknown action' };
+      default: return sec_(req, now);
     }
   } finally {
     lock.releaseLock();
+  }
+}
+
+
+/* ───────────── AI 비서: 회계·상담 데이터 + 승인 실행기 · _server/AI-SECRETARY.md ───────────── */
+var SEC_BOOK = '우리두리 회계장부';
+var SEC_TABS = {
+  '거래내역': ['일자', '구분', '계정과목', '사업·예산항목', '거래처', '적요', '금액', '결제수단', '증빙', '상태', '입력', 'briefId', '입력시각', '행ID'],
+  '예산': ['연도', '사업·예산항목', '계정과목', '예산액', '비고'],
+  '월별요약': [],
+  '상담기록': ['접수일시', '경로', '고객·기관', '연락처', '유형', '요약', '담당', '상태', '다음조치일', 'threadId', 'briefId', '행ID'],
+  '실행기록': ['시각', 'briefId', '단계', 'action', 'gate', '승인자', '결과', '상세']
+};
+var SEC_GATE = {
+  'doc.create': 'server', 'sns.draft': 'server', 'report': 'server', 'sns.schedule': 'dms',
+  'ledger.draft': 'auto', 'consult.log': 'auto', 'mail.draft': 'auto',
+  'ledger.add': 'approve', 'ledger.commit': 'approve', 'mail.send': 'approve', 'consult.reply': 'approve',
+  'calendar.create': 'approve', 'calendar.delete': 'approve',
+  'human': 'human'
+};
+var SEC_MAIL_DAY = 50, SEC_MAIL_TO = 20, SEC_BIG = 1000000;
+var SEC_LABEL = '우리두리/상담', SEC_LABEL_DONE = '우리두리/상담-접수됨';
+var SEC_TZ_ = null;
+function secTz_() { return SEC_TZ_ || (SEC_TZ_ = Session.getScriptTimeZone() || 'Asia/Seoul'); }
+function secFmt_(d, f) { return Utilities.formatDate(d, secTz_(), f); }
+
+/** 하이픈 숫자열이 계좌번호처럼 보이는지: 숫자 10자리 이상, 전화번호·날짜 제외 */
+function secIsAcct_(m) {
+  if (/^0\d{1,2}-\d{3,4}-\d{4}$/.test(m)) return false;
+  if (/^(19|20)\d{2}-\d{1,2}-\d{1,2}$/.test(m)) return false;
+  return m.replace(/\D/g, '').length >= 10;
+}
+/** 계좌·주민·카드번호 감지(저장 거부). 전화번호는 허용 */
+function secPII_(s) {
+  s = String(s == null ? '' : s);
+  if (/\d{6}\s*-\s*[1-4]\d{6}/.test(s)) return '주민등록번호';
+  if (/\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}\b/.test(s) || /\b\d{16}\b/.test(s)) return '카드번호';
+  var acc = s.match(/\b\d{2,6}-\d{2,6}-\d{2,7}(-\d{1,3})?\b/g) || [];
+  for (var i = 0; i < acc.length; i++) if (secIsAcct_(acc[i])) return '계좌번호';
+  if (/(계좌|입금|통장)[^\n]{0,12}\d[\d -]{9,}\d/.test(s)) return '계좌번호';
+  return '';
+}
+function secCheckPII_(obj) {
+  var hit = secPII_(JSON.stringify(obj || {}));
+  if (hit) throw new Error('개인정보(' + hit + ')는 저장할 수 없습니다. 뒷 4자리만 적어 주세요.');
+}
+/** 본문 속 민감번호 가리기(상담 메일 접수용) */
+function secRedact_(s) {
+  return String(s || '').replace(/\d{6}\s*-\s*[1-4]\d{6}/g, '[주민번호 가림]')
+    .replace(/\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}\b/g, '[카드번호 가림]')
+    .replace(/\b\d{2,6}-\d{2,6}-\d{2,7}(-\d{1,3})?\b/g, function (m) { return secIsAcct_(m) ? '[계좌번호 가림]' : m; });
+}
+/** 출력용 마스킹: 전화 가운데, 이메일 앞부분 */
+function secMask_(s) {
+  return secRedact_(s).replace(/(01[016789]|0\d{1,2})-(\d{3,4})-(\d{4})/g, '$1-****-$3')
+    .replace(/([\w.+-]{1,2})[\w.+-]*@([\w-]+\.[\w.-]+)/g, '$1***@$2');
+}
+
+function secBook_() {
+  var id = rProps_()['SEC_BOOK_ID'];
+  if (id) { try { var s0 = SpreadsheetApp.openById(id); if (!DriveApp.getFileById(id).isTrashed()) return s0; } catch (e) { /* 다시 만들기 */ } }
+  var it = folder_().getFilesByName(SEC_BOOK);
+  var ss = it.hasNext() ? SpreadsheetApp.open(it.next()) : null;
+  if (!ss) { ss = SpreadsheetApp.create(SEC_BOOK); DriveApp.getFileById(ss.getId()).moveTo(folder_()); }
+  rSetProp_('SEC_BOOK_ID', ss.getId());
+  secEnsureTabs_(ss);
+  return ss;
+}
+function secEnsureTabs_(ss) {
+  Object.keys(SEC_TABS).forEach(function (name) {
+    var sh = ss.getSheetByName(name);
+    if (!sh) sh = ss.insertSheet(name);
+    var h = SEC_TABS[name];
+    if (h.length && sh.getLastRow() === 0) {
+      sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold').setBackground('#E2EFDA');
+      sh.setFrozenRows(1);
+    }
+  });
+  var d = ss.getSheetByName('Sheet1') || ss.getSheetByName('시트1');
+  if (d && ss.getSheets().length > 1 && d.getLastRow() === 0) ss.deleteSheet(d);
+  var t = ss.getSheetByName('거래내역'); t.getRange('A:A').setNumberFormat('yyyy-mm-dd'); t.getRange('G:G').setNumberFormat('#,##0');
+  var m = ss.getSheetByName('월별요약');
+  if (m.getLastRow() === 0) {
+    m.getRange('A1').setValue('월별 수입·지출 (확정 기준)').setFontWeight('bold');
+    m.getRange('A2').setFormula("=IFERROR(QUERY({ARRAYFORMULA(IF('거래내역'!A2:A=\"\",,TEXT('거래내역'!A2:A,\"yyyy-mm\"))),'거래내역'!B2:B,'거래내역'!G2:G,'거래내역'!J2:J},\"select Col1, sum(Col3) where Col4='확정' and Col1 is not null group by Col1 pivot Col2 label Col1 '월'\",0),\"확정된 거래가 없습니다\")");
+    m.getRange('F1').setValue('사업·예산항목별 집행률 (확정 지출 / 올해 예산)').setFontWeight('bold');
+    m.getRange('F2').setFormula("=IFERROR(QUERY({'거래내역'!D2:D,'거래내역'!G2:G,'거래내역'!B2:B,'거래내역'!J2:J},\"select Col1, sum(Col2) where Col3='지출' and Col4='확정' and Col1 is not null group by Col1 label Col1 '사업·예산항목', sum(Col2) '집행액'\",0),\"\")");
+    m.getRange('H2').setValue('예산액'); m.getRange('I2').setValue('집행률');
+    m.getRange('H3').setFormula("=ARRAYFORMULA(IF(F3:F=\"\",,SUMIFS('예산'!D2:D,'예산'!B2:B,F3:F,'예산'!A2:A,YEAR(TODAY()))))");
+    m.getRange('I3').setFormula("=ARRAYFORMULA(IF((F3:F=\"\")+(H3:H=0),,G3:G/H3:H))");
+    m.getRange('I3:I').setNumberFormat('0.0%'); m.getRange('B:D').setNumberFormat('#,##0'); m.getRange('G:H').setNumberFormat('#,##0');
+  }
+}
+function secSheet_(name) { var ss = secBook_(); var sh = ss.getSheetByName(name); if (!sh) { secEnsureTabs_(ss); sh = ss.getSheetByName(name); } return sh; }
+function secRows_(name) {
+  var sh = secSheet_(name); var n = sh.getLastRow();
+  if (n < 2) return { sh: sh, rows: [] };
+  var w = SEC_TABS[name].length;
+  return { sh: sh, rows: sh.getRange(2, 1, n - 1, w).getValues() };
+}
+function secDate_(v) {
+  if (v instanceof Date) return v;
+  var m = String(v || '').match(/(\d{4})\D+(\d{1,2})\D+(\d{1,2})(?:\D+(\d{1,2}):(\d{2}))?/);
+  if (m) return new Date(+m[1], +m[2] - 1, +m[3], m[4] ? +m[4] : 0, m[5] ? +m[5] : 0);
+  var d = new Date(v); if (isNaN(d.getTime())) throw new Error('날짜 형식 오류: ' + v); return d;
+}
+function secAmount_(v) { var n = Number(String(v == null ? '' : v).replace(/[^\d.-]/g, '')); if (!(n > 0)) throw new Error('금액 오류: ' + v); return Math.round(n); }
+function secRowId_(p, i) { return p + secFmt_(new Date(), 'yyMMddHHmmss') + '-' + Math.floor(Math.random() * 9000 + 1000) + (i == null ? '' : '-' + i); }
+
+/* ── 실행 액션 ── */
+var SEC_RUN = {
+  'ledger.draft': function (p, c) { return secLedgerAppend_(p, c, '검토대기', 'AI'); },
+  'ledger.add': function (p, c) { return secLedgerAppend_(p, c, '확정', '승인:' + c.who); },
+  'ledger.commit': function (p, c) {
+    var ids = (p.rowIds || []).map(String); if (!ids.length) throw new Error('rowIds가 필요합니다.');
+    var d = secRows_('거래내역'), done = [], miss = [];
+    ids.forEach(function (id) {
+      var i = d.rows.findIndex(function (r) { return String(r[13]) === id; });
+      if (i < 0) { miss.push(id); return; }
+      if (Number(d.rows[i][6]) >= SEC_BIG && c.role !== '대표') throw new Error('100만원 이상 거래(' + id + ')는 대표 승인만 확정할 수 있습니다.');
+    });
+    ids.forEach(function (id) {
+      var i = d.rows.findIndex(function (r) { return String(r[13]) === id; }); if (i < 0) return;
+      d.sh.getRange(i + 2, 10, 1, 2).setValues([['확정', String(d.rows[i][10] || 'AI') + '→승인:' + c.who]]); done.push(id);
+    });
+    return { committed: done, missing: miss };
+  },
+  'consult.log': function (p, c) {
+    secCheckPII_(p);
+    var d = secRows_('상담기록');
+    var map = { received: 0, channel: 1, customer: 2, contact: 3, type: 4, summary: 5, owner: 6, status: 7, nextDate: 8, threadId: 9 };
+    if (p.rowId) {
+      var i = d.rows.findIndex(function (r) { return String(r[11]) === String(p.rowId); });
+      if (i < 0) throw new Error('상담 행 없음: ' + p.rowId);
+      var row = d.rows[i].slice();
+      Object.keys(map).forEach(function (k) { if (p[k] != null && p[k] !== '') row[map[k]] = (k === 'nextDate' || k === 'received') ? secDate_(p[k]) : String(p[k]).slice(0, 2000); });
+      d.sh.getRange(i + 2, 1, 1, row.length).setValues([row]);
+      return { rowId: p.rowId, updated: true };
+    }
+    var id = secRowId_('C');
+    d.sh.appendRow([p.received ? secDate_(p.received) : new Date(), p.channel || '기타', p.customer || '', p.contact || '', p.type || '기타',
+      String(p.summary || '').slice(0, 2000), p.owner || '', p.status || '접수', p.nextDate ? secDate_(p.nextDate) : '', p.threadId || '', c.briefId, id]);
+    return { rowId: id, created: true };
+  },
+  'mail.draft': function (p, c) { var m = secMailArgs_(p, c, false); var dr = GmailApp.createDraft(m.to, m.subject, m.body, m.opt); return { draftId: dr.getId(), to: secMask_(m.to) }; },
+  'mail.send': function (p, c) {
+    var m = secMailArgs_(p, c, true); secMailQuota_(1);
+    GmailApp.sendEmail(m.to, m.subject, m.body, m.opt);
+    return { sent: true, to: secMask_(m.to), subject: m.subject };
+  },
+  'consult.reply': function (p, c) {
+    if (!p.threadId) throw new Error('threadId가 필요합니다.');
+    var body = String(p.body || ''); if (!body) throw new Error('답장 본문이 필요합니다.');
+    secCheckPII_(body); secMoneyGate_(body, c); secMailQuota_(1);
+    var th = GmailApp.getThreadById(String(p.threadId)); if (!th) throw new Error('메일 스레드를 찾을 수 없습니다.');
+    th.reply(body);
+    if (p.rowId) SEC_RUN['consult.log']({ rowId: p.rowId, status: '답변완료' }, c);
+    return { replied: true, threadId: String(p.threadId) };
+  },
+  'calendar.create': function (p, c) {
+    if (!p.title || !p.start) throw new Error('title, start가 필요합니다.');
+    var s = secDate_(p.start), e = p.end ? secDate_(p.end) : new Date(s.getTime() + 3600000);
+    var ev = CalendarApp.getDefaultCalendar().createEvent(String(p.title).slice(0, 200), s, e, { location: String(p.location || ''), description: String(p.description || '') + '\n(우리두리 AI 비서 · ' + c.briefId + ')' });
+    return { eventId: ev.getId(), start: secFmt_(s, 'yyyy-MM-dd HH:mm') };
+  },
+  'calendar.delete': function (p, c) {
+    var ev = CalendarApp.getDefaultCalendar().getEventById(String(p.eventId || '')); if (!ev) throw new Error('일정을 찾을 수 없습니다.');
+    ev.deleteEvent(); return { deleted: true };
+  }
+};
+function secLedgerAppend_(p, c, status, by) {
+  var rows = Array.isArray(p.rows) ? p.rows.slice(0, 200) : []; if (!rows.length) throw new Error('rows가 필요합니다.');
+  secCheckPII_(rows);
+  var ids = [], vals = rows.map(function (r, i) {
+    var type = String(r.type || r['구분'] || ''); if (type !== '수입' && type !== '지출') throw new Error('구분은 수입/지출이어야 합니다.');
+    var amt = secAmount_(r.amount != null ? r.amount : r['금액']);
+    if (status === '확정' && amt >= SEC_BIG && c.role !== '대표') throw new Error('100만원 이상 거래는 대표 승인만 확정할 수 있습니다.');
+    var id = secRowId_('L', i); ids.push(id);
+    return [secDate_(r.date || r['일자']), type, r.account || r['계정과목'] || '', r.budgetItem || r['사업·예산항목'] || '', r.vendor || r['거래처'] || '',
+      String(r.memo || r['적요'] || '').slice(0, 500), amt, r.method || r['결제수단'] || '', r.evidence || r['증빙'] || '', status, by, c.briefId, new Date(), id];
+  });
+  var sh = secSheet_('거래내역'); sh.getRange(sh.getLastRow() + 1, 1, vals.length, vals[0].length).setValues(vals);
+  return { rowIds: ids, status: status, count: ids.length };
+}
+function secMoneyGate_(text, c) { if (/\d[\d,]*\s*(만\s*)?원|₩\s*\d/.test(String(text)) && c.role !== '대표') throw new Error('금액이 들어간 메일은 대표 승인만 보낼 수 있습니다.'); }
+function secMailArgs_(p, c, sending) {
+  var list = [].concat(p.to || []).join(',').split(/[,;\s]+/).filter(Boolean);
+  var cc = [].concat(p.cc || []).join(',').split(/[,;\s]+/).filter(Boolean);
+  if (!list.length) throw new Error('받는 사람이 필요합니다.');
+  if (list.length + cc.length > SEC_MAIL_TO) throw new Error('수신자 ' + SEC_MAIL_TO + '명 초과 — 대량 발송은 사람이 직접 해 주세요.');
+  list.concat(cc).forEach(function (a) { if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(a)) throw new Error('메일 주소 오류: ' + a); });
+  var subject = String(p.subject || '').slice(0, 200), body = String(p.body || '');
+  if (!subject || !body) throw new Error('제목과 본문이 필요합니다.');
+  secCheckPII_(subject + '\n' + body);
+  if (sending) secMoneyGate_(subject + '\n' + body, c);
+  var opt = { name: String(p.fromName || '우리두리사회적협동조합') }; if (cc.length) opt.cc = cc.join(',');
+  return { to: list.join(','), subject: subject, body: body, opt: opt };
+}
+function secMailQuota_(n) {
+  var k = 'SEC_MAIL_' + secFmt_(new Date(), 'yyyyMMdd'); var used = Number(rProps_()[k] || 0);
+  if (used + n > SEC_MAIL_DAY) throw new Error('오늘 메일 발송 한도(' + SEC_MAIL_DAY + '통)를 넘었습니다.');
+  rSetProp_(k, String(used + n));
+}
+
+/* ── 실행기 ── */
+function secLog_(briefId, n, action, gate, who, status, detail) {
+  try { secSheet_('실행기록').appendRow([new Date(), briefId, n, action, gate, who, status, String(detail || '').slice(0, 500)]); } catch (e) { /* 기록 실패는 무시 */ }
+}
+function secExec_(req, mode, now) {
+  var briefId = rId_({ id: req.briefId });
+  var steps = Array.isArray(req.steps) ? req.steps.slice(0, 20) : [];
+  if (!steps.length) throw new Error('steps가 필요합니다.');
+  var who = 'server', role = '';
+  if (mode === 'approve') {
+    var ak = rProps_()['APPROVE_KEY'];
+    if (ak && String(req.approveKey || '') !== ak) return { ok: false, error: 'approve-key' };
+    var a = req.approvedBy || {}; role = String(a.role || '');
+    if (role !== '대표' && role !== '관리자') return { ok: false, error: '승인은 대표·관리자만 할 수 있습니다.' };
+    who = role + (a.name ? '(' + String(a.name).slice(0, 20) + ')' : '');
+  }
+  var ex = rGet_('exec', briefId);
+  var rec = (ex && ex.data) || { briefId: briefId, steps: {}, createdAt: now };
+  var results = [];
+  steps.forEach(function (st) {
+    var n = String(st.n != null ? st.n : results.length + 1), action = String(st.action || ''), gate = SEC_GATE[action];
+    var r = { n: n, action: action, gate: gate || 'unknown', at: now };
+    var prev = rec.steps[n];
+    if (prev && prev.status === 'done' && prev.action === action) { r.status = 'done'; r.duplicate = true; r.result = prev.result; results.push(r); return; }
+    if (!gate) { r.status = 'failed'; r.error = '알 수 없는 action'; }
+    else if (gate === 'human') { r.status = 'rejected'; r.error = '사람이 직접 하는 단계입니다(AI 실행 불가).'; }
+    else if (gate === 'server' || gate === 'dms') { r.status = 'skipped'; r.note = gate === 'server' ? '서버 부서가 처리하는 단계' : 'DMS SNS 봇이 처리하는 단계'; }
+    else if (mode === 'auto' && gate !== 'auto') { r.status = 'rejected'; r.error = '승인 필요 단계 — DMS에서 대표·관리자 승인으로만 실행됩니다.'; }
+    else {
+      try { r.result = SEC_RUN[action](st.params || {}, { briefId: briefId, who: who, role: role, n: n }); r.status = 'done'; }
+      catch (e) { r.status = 'failed'; r.error = String((e && e.message) || e).slice(0, 300); }
+    }
+    r.by = who;
+    if (r.status !== 'skipped') rec.steps[n] = r;
+    secLog_(briefId, n, action, r.gate, who, r.status, r.error || JSON.stringify(r.result || r.note || ''));
+    results.push(r);
+  });
+  rec.updatedAt = now; rMeta_(rec).updatedAt = now;
+  rPut_('exec', briefId, rec, ex);
+  return { ok: true, briefId: briefId, results: results };
+}
+
+/* ── 분석 데이터 ── */
+function secData_(req) {
+  var parts = Array.isArray(req.parts) && req.parts.length ? req.parts : ['ledger', 'budget', 'consult', 'sns'];
+  var months = Math.max(1, Math.min(24, Number(req.months) || 3));
+  var out = { ok: true, generatedAt: rNow_(), months: months, bookId: secBook_().getId() };
+  var now = new Date(), from = new Date(now.getFullYear(), now.getMonth() - months + 1, 1);
+  if (parts.indexOf('ledger') >= 0 || parts.indexOf('budget') >= 0) {
+    var L = secRows_('거래내역').rows, mm = {}, acc = {}, items = {}, pending = 0, unproven = 0, recent = [];
+    L.forEach(function (r) {
+      if (!r[0]) return; var d = r[0] instanceof Date ? r[0] : secDate_(r[0]);
+      var st = String(r[9]), type = String(r[1]), amt = Number(r[6]) || 0;
+      if (st === '검토대기') pending++;
+      if (st !== '확정') return;
+      if (type === '지출' && !String(r[8]).trim()) unproven++;
+      if (type === '지출' && d.getFullYear() === now.getFullYear()) { var it = String(r[3] || '(미지정)'); items[it] = (items[it] || 0) + amt; }
+      if (d < from) return;
+      var k = secFmt_(d, 'yyyy-MM'); mm[k] = mm[k] || { month: k, income: 0, expense: 0 };
+      if (type === '수입') mm[k].income += amt; else mm[k].expense += amt;
+      var a = String(r[2] || '(미지정)'); acc[a] = acc[a] || { account: a, income: 0, expense: 0 }; acc[a][type === '수입' ? 'income' : 'expense'] += amt;
+    });
+    L.slice(-20).forEach(function (r) {
+      if (!r[0]) return;
+      recent.push({ date: r[0] instanceof Date ? secFmt_(r[0], 'yyyy-MM-dd') : String(r[0]), type: r[1], account: r[2], budgetItem: r[3], vendor: secMask_(r[4]), memo: secMask_(r[5]), amount: Number(r[6]) || 0, evidence: r[8] ? 'Y' : '', status: r[9], rowId: r[13] });
+    });
+    var B = secRows_('예산').rows, bud = {};
+    B.forEach(function (r) { if (Number(r[0]) === now.getFullYear() && r[1]) bud[String(r[1])] = (bud[String(r[1])] || 0) + (Number(r[3]) || 0); });
+    var budget = Object.keys(Object.assign({}, bud, items)).map(function (k) { var b = bud[k] || 0, s = items[k] || 0; return { item: k, budget: b, spent: s, rate: b ? Math.round(s / b * 1000) / 10 : null }; });
+    var ms = Object.keys(mm).sort().map(function (k) { mm[k].net = mm[k].income - mm[k].expense; return mm[k]; });
+    out.ledger = { months: ms, byAccount: Object.keys(acc).map(function (k) { return acc[k]; }), pending: pending, unproven: unproven, rows: L.length, recent: recent };
+    out.budget = { year: now.getFullYear(), items: budget };
+  }
+  if (parts.indexOf('consult') >= 0) {
+    var C = secRows_('상담기록').rows, counts = {}, open = [];
+    C.forEach(function (r) {
+      var st = String(r[7] || '접수'); counts[st] = (counts[st] || 0) + 1;
+      if (st !== '종결' && st !== '답변완료') open.push({ received: r[0] instanceof Date ? secFmt_(r[0], 'yyyy-MM-dd HH:mm') : String(r[0]), channel: r[1], customer: secMask_(r[2]), contact: secMask_(r[3]), type: r[4], summary: secMask_(String(r[5]).slice(0, 300)), owner: r[6], status: st, nextDate: r[8] instanceof Date ? secFmt_(r[8], 'yyyy-MM-dd') : String(r[8] || ''), threadId: r[9], rowId: r[11] });
+    });
+    out.consult = { total: C.length, counts: counts, open: open.slice(-30) };
+  }
+  if (parts.indexOf('sns') >= 0) {
+    var inb = rList_('inbox').filter(function (x) { return rMeta_(x.data).state !== 'imported'; });
+    out.sns = { inboxPending: inb.filter(function (x) { return /sns/i.test(String(x.data.type || x.data.kind || x.data.dept || x.data.id || '')); }).length, inboxPendingAll: inb.length };
+  }
+  return out;
+}
+
+/* ── 상담 메일 접수 (10분 트리거) ── */
+function secLabel_(name) { return GmailApp.getUserLabelByName(name) || GmailApp.createLabel(name); }
+function secGuessType_(s) {
+  if (/수강|수업|교실|프로그램|등록|신청/.test(s)) return '수강문의';
+  if (/대관|장소|공간/.test(s)) return '대관';
+  if (/협력|제휴|협약|후원|강사/.test(s)) return '협력';
+  if (/불편|민원|환불|항의/.test(s)) return '민원';
+  return '기타';
+}
+function secIntake_() {
+  var lab = secLabel_(SEC_LABEL), done = secLabel_(SEC_LABEL_DONE);
+  var threads = lab.getThreads(0, 20), made = [];
+  threads.forEach(function (th) {
+    if (th.getLabels().some(function (l) { return l.getName() === SEC_LABEL_DONE; })) return;
+    var msgs = th.getMessages(), m = msgs[msgs.length - 1], first = msgs[0];
+    var from = first.getFrom(), em = (from.match(/<([^>]+)>/) || [0, from])[1], nm = from.replace(/<[^>]*>/, '').replace(/"/g, '').trim() || em;
+    var subj = th.getFirstMessageSubject() || '(제목 없음)', body = secRedact_(m.getPlainBody()).slice(0, 3000);
+    var now = rNow_(), c = { briefId: '', who: 'intake', role: '' };
+    var row = SEC_RUN['consult.log']({ received: secFmt_(first.getDate(), 'yyyy-MM-dd HH:mm'), channel: '메일', customer: nm, contact: em, type: secGuessType_(subj + ' ' + body), summary: secRedact_(subj + ' — ' + body.replace(/\s+/g, ' ').slice(0, 300)), status: '접수', threadId: th.getId() }, c);
+    var id = ('consult-' + th.getId()).replace(/[^\w.-]/g, '').slice(0, 80);
+    var r = rEnqueue_({ id: id, command: '상담 응대: ' + subj, domain: 'consult', content: '보낸 사람: ' + nm + ' <' + secMask_(em) + '>\n제목: ' + subj + '\n\n' + body,
+      consult: { rowId: row.rowId, threadId: th.getId(), channel: '메일' }, from: 'gmail-intake', createdAt: now }, now);
+    th.addLabel(done);
+    made.push({ id: id, rowId: row.rowId, dispatch: r.dispatch || '' });
+  });
+  return { ok: true, intake: made.length, items: made };
+}
+/** 시간 트리거용(10분) */
+function relayConsultIntake() {
+  var lock = LockService.getScriptLock(); lock.waitLock(25000);
+  try { var r = secIntake_(); if (r.intake) Logger.log('상담 접수 ' + r.intake + '건'); return r; } finally { lock.releaseLock(); }
+}
+/** 편집기에서 1회: 회계장부·라벨·승인 키·트리거 준비 (승인 키는 처음 1번만 생성) */
+function setupSecretary() {
+  var ss = secBook_(); secEnsureTabs_(ss);
+  secLabel_(SEC_LABEL); secLabel_(SEC_LABEL_DONE);
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'relayConsultIntake') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('relayConsultIntake').timeBased().everyMinutes(10).create();
+  if (!rProps_()['APPROVE_KEY']) rSetProp_('APPROVE_KEY', Utilities.getUuid().replace(/-/g, ''));
+  CalendarApp.getDefaultCalendar();
+  Logger.log('회계장부: ' + ss.getUrl());
+  Logger.log('승인 키(DMS AI 비서 설정에 입력): ' + rProps_()['APPROVE_KEY']);
+}
+
+function sec_(req, now) {
+  switch (req.action) {
+    case 'relay_exec': return secExec_(req, 'approve', now);
+    case 'relay_exec_auto': return secExec_(req, 'auto', now);
+    case 'relay_exec_status': {
+      var ex = rGet_('exec', rId_({ id: req.briefId }));
+      return { ok: true, briefId: String(req.briefId), steps: ex && ex.data ? ex.data.steps : {}, updatedAt: ex && ex.data ? ex.data.updatedAt : null };
+    }
+    case 'relay_data': return secData_(req);
+    case 'relay_consult_intake': return secIntake_();
+    case 'relay_exec_cleanup': {
+      // 시험 정리용: briefId 로 만든 장부·상담 행과 실행 기록 삭제 (승인 키 필요)
+      var ak = rProps_()['APPROVE_KEY']; if (ak && String(req.approveKey || '') !== ak) return { ok: false, error: 'approve-key' };
+      var bid = rId_({ id: req.briefId }), del = 0;
+      [['거래내역', 11], ['상담기록', 10]].forEach(function (t) {
+        var d = secRows_(t[0]);
+        for (var i = d.rows.length - 1; i >= 0; i--) if (String(d.rows[i][t[1]]) === bid || (req.rowIds || []).indexOf(String(d.rows[i][t[0] === '거래내역' ? 13 : 11])) >= 0) { d.sh.deleteRow(i + 2); del++; }
+      });
+      var e2 = rGet_('exec', bid); if (e2) e2.file.setTrashed(true);
+      return { ok: true, deletedRows: del, execTrashed: !!e2 };
+    }
+    default: return { ok: false, error: 'unknown action' };
   }
 }
