@@ -19,6 +19,7 @@ var MAX_ROWS = 5000, MAX_COLS = 60, MAX_SHEETS = 20;
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.page === 'approve') return v2ApprovePage_();
+  if (e && e.parameter && e.parameter.page === 'insights') return v3InsightsPage_(e);
   return out_({ ok: true, service: 'wooridoori-dms-sheets', v: 1 });
 }
 
@@ -34,6 +35,7 @@ function doPost(e) {
       case 'list': return out_(list_());
       case 'delete': return out_(remove_(req));
       default:
+        if (v3Handles_(req.action)) return out_(v3_(req));
         if (v2Handles_(req.action)) return out_(v2_(req));
         if (req.action === 'relay_fetch_url') return out_(fetchUrl_(req));
         if (String(req.action || '').indexOf('relay_acct_') === 0) return out_(acct_(req));
@@ -287,6 +289,7 @@ function relay_(req) {
           rMeta_(r).state = 'stored'; r._relay.updatedAt = now; rPut_('responses', id, r, ex); nr++;
         });
         (Array.isArray(req.inbox) ? req.inbox : []).slice(0, 100).forEach(function (t) {
+          if (t && t.type === 'weekly_report') { v3StoreWeekly_(t, now); ni++; return; }
           var id = rId_(t); var ex = rGet_('inbox', id);
           if (ex && ex.data && rMeta_(ex.data).state === 'imported') { skipped++; return; }
           rMeta_(t).state = 'pending'; t._relay.updatedAt = now; rPut_('inbox', id, t, ex); ni++;

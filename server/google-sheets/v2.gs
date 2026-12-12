@@ -262,20 +262,20 @@ function sendDailyDigest(opt) {
     secRows_('거래내역').rows.forEach(function (r) { if (!(r[0] instanceof Date) || Utilities.formatDate(r[0], tz, 'yyyy-MM') !== mon) return; if (r[9] === '검토대기') pend++; if (r[9] !== '확정') return; if (r[1] === '수입') inc += Number(r[6]) || 0; else exp += Number(r[6]) || 0; });
     if (inc || exp || pend) sec.push(['이번 달 장부', ['수입 ' + inc.toLocaleString() + '원 · 지출 ' + exp.toLocaleString() + '원' + (pend ? ' · 검토대기 ' + pend + '건' : '')]]); } catch (e) { /* noop */ }
   // 인사이트
-  try { var ins = v2Rows_(v2Ops_(), '인사이트').filter(function (r) { return r['상태'] === '새로움'; });
-    if (ins.length) sec.push(['AI가 새로 찾은 정보 ' + ins.length + '건', ins.slice(0, 5).map(function (r) { return '[' + r['분류'] + '] ' + r['제목'] + ' — ' + String(r['요약']).slice(0, 80); })]); } catch (e) { /* noop */ }
-  if (!sec.length && !opt.force) return { sent: false, reason: 'empty' };
+  var insD = { html: '', plain: '', ids: [] }; try { insD = v3DigestInsights_(); } catch (e) { /* noop */ }
+  if (!sec.length && !insD.ids.length && !opt.force) return { sent: false, reason: 'empty' };
   var url = v2PageUrl_();
   var esc = function (s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
   var html = '<div style="font-family:Malgun Gothic,sans-serif;max-width:560px"><h2 style="color:#1F3864">우리두리 오늘의 요약 · ' + ymd(today) + '</h2>' +
-    (sec.length ? sec.map(function (s) { return '<h3 style="margin:16px 0 6px;font-size:15px">' + esc(s[0]) + '</h3><ul style="margin:0;padding-left:18px">' + s[1].map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul>'; }).join('') : '<p>오늘은 알릴 내용이 없습니다.</p>') +
+    (sec.length ? sec.map(function (s) { return '<h3 style="margin:16px 0 6px;font-size:15px">' + esc(s[0]) + '</h3><ul style="margin:0;padding-left:18px">' + s[1].map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul>'; }).join('') : (insD.html ? '' : '<p>오늘은 알릴 내용이 없습니다.</p>')) + insD.html +
     (url ? '<p style="margin-top:20px"><a href="' + url + '" style="background:#1F3864;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none">휴대폰 승인함 열기</a></p>' : '') +
     '<p style="color:#888;font-size:12px">우리두리 AI 비서가 보낸 자동 요약입니다. 받는 사람·시각은 DMS「AI 비서」설정에서 바꿀 수 있습니다.</p></div>';
-  var plain = sec.map(function (s) { return '■ ' + s[0] + '\n' + s[1].map(function (x) { return ' · ' + x; }).join('\n'); }).join('\n\n') + (url ? '\n\n승인함: ' + url : '');
+  var plain = sec.map(function (s) { return '■ ' + s[0] + '\n' + s[1].map(function (x) { return ' · ' + x; }).join('\n'); }).join('\n\n') + (insD.plain ? '\n\n' + insD.plain : '') + (url ? '\n\n승인함: ' + url : '');
   var to = opt.to || v2NotifySettings_().digestTo;
   GmailApp.sendEmail(to, '[우리두리 AI] 오늘의 요약 ' + ymd(today), plain, { htmlBody: html, name: '우리두리 AI 비서' });
   v2Tg_('우리두리 오늘의 요약 ' + ymd(today) + '\n\n' + plain);
-  return { sent: true, sections: sec.length };
+  if (!opt.noMark) { try { v3MarkInsSent_(insD.ids); } catch (e) { /* noop */ } }
+  return { sent: true, sections: sec.length, insights: insD.ids.length };
 }
 
 /* 승인함 웹페이지 */
@@ -455,7 +455,7 @@ function v2InsightPush_(items) {
   items.forEach(function (it) {
     var k = String(it.title || '').trim() + '|' + String(it.source || '').slice(0, 120); if (!it.title || seen[k]) return; seen[k] = 1;
     var id = 'I' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMddHHmmss') + Math.floor(Math.random() * 90 + 10);
-    sh.appendRow([id, new Date(), String(it.category || '업계동향'), String(it.title).slice(0, 200), String(it.summary || '').slice(0, 2000), String(it.source || '').slice(0, 1000), String(it.apply || '').slice(0, 2000), String(it.confidence || '중간'), '새로움', '', '']);
+    sh.appendRow([id, new Date(), String(it.category || '업계동향'), String(it.title).slice(0, 200), String(it.summary || '').slice(0, 2000), String(it.source || '').slice(0, 1000), (String(it.apply || '') + (it.effect ? '\n예상 효과: ' + String(it.effect).slice(0, 300) : '') + (it.due || it.deadline ? '\n마감: ' + String(it.due || it.deadline).slice(0, 40) : '')).slice(0, 2400), String(it.confidence || '중간'), '새로움', '', '']);
     added.push(id);
   });
   return { ok: true, added: added };
