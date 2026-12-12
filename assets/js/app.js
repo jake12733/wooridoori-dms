@@ -12,6 +12,7 @@
 
   // 메뉴: roles에 포함된 직급에게만 보임 (라우트 권한과 동일)
   const NAV = [
+    { path: '/secretary', label: 'AI 비서', icon: 'sparkles', badge: 'sec', roles: ALL },
     { path: '/dashboard', label: '대시보드', icon: 'home', roles: CEO },
     { path: '/docs', label: '통합 문서함', icon: 'folder', roles: ALL },
     { path: '/ai', label: 'AI', icon: 'sparkles', roles: ALL },
@@ -35,7 +36,7 @@
   ];
 
   const ROUTES = [
-    ['/dashboard', 'dashboard', CEO], ['/docs', 'docs', ALL], ['/docs/:folder', 'docs', ALL], ['/doc/:id', 'docView', ALL], ['/new/:kind', 'newDoc', ALL], ['/ai', 'ai', ALL],
+    ['/secretary', 'secretary', ALL], ['/dashboard', 'dashboard', CEO], ['/docs', 'docs', ALL], ['/docs/:folder', 'docs', ALL], ['/doc/:id', 'docView', ALL], ['/new/:kind', 'newDoc', ALL], ['/ai', 'ai', ALL],
     ['/templates', 'templates', ALL], ['/inbox', 'inbox', ALL], ['/notices', 'notices', ALL], ['/workflow', 'workflow', CEO], ['/checklist', 'checklist', CHECK],
     ['/contracts', 'contracts', CEO], ['/contract/:id', 'contract', CEO], ['/attendance', 'attendance', ALL], ['/attendance/me', 'attendanceMe', ['admin']],
     ['/finance', 'finance', CEO], ['/people', 'people', CEO], ['/vault', 'vault', CEO], ['/audit', 'audit', CEO], ['/launcher', 'launcher', CEO],
@@ -67,7 +68,8 @@
       ? WD.wf.expiryAlerts().filter((a) => a.kind === '계약 종료' && !a.renewed).length + db.contracts.filter((c) => c.status === 'SIGNED').length
       : db.contracts.filter((c) => c.userId === u.id && c.status === 'SENT').length;
     const notice = WD.noticeUnread ? WD.noticeUnread(u) : 0;
-    return { inbox, wf, contract, notice };
+    const sec = WD.isTop(u) && WD.secretary?.pendingCount ? WD.secretary.pendingCount() : 0;
+    return { inbox, wf, contract, notice, sec };
   }
 
   function shell(u, route) {
