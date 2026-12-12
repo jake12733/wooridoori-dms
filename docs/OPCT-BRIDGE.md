@@ -157,3 +157,11 @@ DMS(브라우저) ◀─상태──── _sync/responses/<요청id>.json ◀�
 
 ### 명령 큐 테스트 (2026-12-12, v=20261212b)
 운영 데이터와 분리된 출처(example.com)에 DMS 스크립트를 올리고 OPFS 핸들로 확인: send(문서 지정) → requests 파일 생성(id 형식 · from=ceo · 주민번호 마스킹 · 이름·이메일 없음) → 대표 전용 문서 첨부 거부(파일 안 만듦) → responses에 done·need_input 수동 투입 → 동기화 1회로 상태 갱신 · 알림함 1건 · inbox 초안 1건 검토 필요 등록 → 재동기화 시 알림 중복 없음 → [답하기] → replyTo 새 요청 → running 반영. 화면: 두 입력창 옆 버튼 표시·클릭 시 요청 생성·입력 비움, 기존 [실행]은 실행 안 됨, 요청 현황 표 표시.
+
+
+## 파일 형식 (format) — 2026-12-13
+
+- 요청 JSON(`_sync/requests`)과 inbox 작업 JSON에 선택 필드 `format`: `"pdf" | "hwpx" | "docx" | "xlsx" | "gsheet"`.
+- DMS가 보낼 때: 명령에 "PDF로 / 한글 파일로 / 엑셀로 / 구글 시트에" 같은 말이 있으면 자동으로 채움.
+- OPCT(문서관)는 요청의 format 또는 명령 속 형식을 inbox 작업 JSON에 그대로 기록. 표는 마크다운 표로 써야 엑셀·구글 시트로 변환됨.
+- DMS에서 그 작업을 승인하면 만들어진 문서를 해당 형식으로 바로 내보냄(대표·관리자만, 감사 로그). 자세한 내용: docs/GOOGLE-SHEETS.md
