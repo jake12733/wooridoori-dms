@@ -44,6 +44,61 @@
     };
 
     let autoDocResult = null;
+
+    /* ---------- 파일로 받기: 모든 답변 → PDF·한글·워드·엑셀·구글시트·PPT·이미지·CSV·TXT·MD·HTML ---------- */
+    const FX = () => WD.fmtx;
+    const FP = () => WD.fmtxPlus;
+    const FILE_FMTS = ['pdf', 'hwpx', 'docx', 'xlsx', 'gsheet', 'pptx', 'png', 'jpg', 'csv', 'txt', 'md', 'html'];
+    const fmtLabel = (k) => (k === 'hwpx' || k === 'hwp' ? '한글(HWPX)' : FX()?.FORMATS?.[k]?.label || String(k).toUpperCase());
+    const canFile = () => !!WD.sec?.canExport?.(WD.auth.currentRaw());
+    const isFileMsg = (m) => !!(m && (m.fileOut || m.fileAsk || m.fileNeedApproval));
+    const srcIdxFrom = (i) => { for (let k = Math.min(i, messages.length - 1); k >= 0; k--) { const m = messages[k]; if (m.role === 'model' && !isFileMsg(m) && (m.text || m.autoDoc || m.sns)) return k; } return -1; };
+    const promptFor = (i) => { for (let k = i - 1; k >= 0; k--) if (messages[k].role === 'user') return messages[k].text; return ''; };
+    const modelOf = (i) => {
+      const m = messages[i]; const P = FP();
+      const title = P.titleFromPrompt(promptFor(i));
+      if (m.autoDoc?.html) return P.mdToModel('', { html: m.autoDoc.html, title: m.autoDoc.title });
+      if (m.sns?.blog?.html) return P.mdToModel('', { html: m.sns.blog.html, title: m.sns.blog.title || title });
+      return P.mdToModel(m.text, { title, styleKind: m.linkReport ? '보고서' : undefined });
+    };
+    const requestApproval = (i, fmt) => {
+      const si = srcIdxFrom(i);
+      if (si < 0 || !writable.length) { WD.ui.toast('저장할 답변이나 폴더가 없습니다.', 'error'); return; }
+      const mdl = modelOf(si); const lab = fmtLabel(fmt || 'pdf');
+      try { FX().consumeCmd?.(); } catch (e) { /* noop */ }
+      const d = WD.wf.createDoc({ title: mdl.title, kind: 'doc', folderId: writable[0].id, content: mdl.html, docDate: WD.ymd(), memo: `AI 채팅 답변 · ${lab} 파일 요청`, tags: ['우리두리AI', '파일요청'], note: `우리두리 AI 채팅 → ${lab} 파일 요청 (대표·관리자 승인 후 문서 화면에서 내보내기)`, status: 'PENDING' });
+      try { WD.auditTx('EXPORT_REQUEST', { type: 'document', id: d.id, name: d.title }, `${lab} 파일 요청 (AI 채팅, 승인 대기)`); } catch (e) { /* noop */ }
+      WD.ui.toast('문서함에 저장하고 대표님께 승인 요청을 보냈습니다.', 'success');
+      WD.app.go(`#/doc/${d.id}`);
+    };
+    /** i번째(또는 그 앞) 답변을 fmt 파일로. announce=true면 채팅에 결과 메시지 + [다시 받기] */
+    const exportMsg = async (i, fmt, { announce = false } = {}) => {
+      const si = srcIdxFrom(i);
+      if (si < 0 || !FX()?.exportModel || !FP()) { WD.ui.toast('파일로 만들 답변이 없습니다.', 'error'); return null; }
+      const lab = fmtLabel(fmt);
+      if (!canFile()) {
+        if (announce) { messages.push({ role: 'model', text: `${lab} 파일 내보내기는 대표·관리자만 할 수 있어요. 아래 [문서함에 저장 후 승인 요청]을 누르면 문서함에 저장되고 대표님께 결재 요청이 갑니다. 승인 뒤 문서 화면에서 ${lab}로 받을 수 있어요.`, fileNeedApproval: { fmt } }); saveChat(); renderChat(); }
+        else WD.ui.toast('파일 내보내기는 대표·관리자 승인이 필요합니다. [문서함에 저장 후 승인 요청]을 이용하세요.', 'info');
+        return null;
+      }
+      try { FX().consumeCmd?.(); } catch (e) { /* noop */ }
+      const r = await FX().exportModel(modelOf(si), fmt, { source: 'ai-chat' });
+      if (r?.ok) {
+        const lab2 = fmtLabel(r.fmt || fmt);
+        const msg = `${lab2} 파일을 만들었어요 (${r.name})${(r.fmt || fmt) === 'hwpx' ? '\n' + FX().HWP_NOTE : ''}${r.url ? '\n' + r.url : ''}`;
+        if (announce) { messages.push({ role: 'model', text: msg, fileOut: { fmt: r.fmt || fmt, name: r.name }, model: '파일 만들기' }); saveChat(); renderChat(); }
+        else WD.ui.toast(msg, 'success');
+      }
+      return r;
+    };
+    const fileMenuHTML = (idx, m) => {
+      if (!WD.fmtx || !WD.fmtxPlus || m.role !== 'model') return '';
+      if (m.fileOut) return canFile() ? `<button type="button" class="btn sm primary" data-file-again="${idx}">${I('download', 'xs')} 다시 받기</button>` : '';
+      if (m.fileNeedApproval) return writable.length ? `<button type="button" class="btn sm primary" data-file-req="${idx}:${esc(m.fileNeedApproval.fmt)}">${I('save', 'xs')} 문서함에 저장 후 승인 요청</button>` : '';
+      if (m.fileAsk) return '';
+      if (!canFile()) return `<span class="tiny muted">파일로 받기: 대표·관리자 승인 필요</span>${writable.length ? `<button type="button" class="btn sm ghost" data-file-req="${idx}:pdf">${I('save', 'xs')} 문서함에 저장 후 승인 요청</button>` : ''}`;
+      return `<details class="ai-file-menu" style="display:inline-block;vertical-align:top"><summary class="btn sm ghost" style="list-style:none;cursor:pointer">${I('download', 'xs')} 파일로 받기 ▾</summary><div class="row gap-s wrap" style="margin-top:6px;max-width:600px">${FILE_FMTS.map((k) => `<button type="button" class="btn sm ghost" data-file-fmt="${idx}:${k}"${k === 'hwpx' ? ` title="${esc(WD.fmtx.HWP_NOTE)}"` : ''}>${esc(fmtLabel(k))}</button>`).join('')}</div></details>`;
+    };
     let snsResult = null;
 
     el.innerHTML = `<div class="page">
@@ -230,9 +285,10 @@
           </div>` : ''}
           ${m.autoDoc ? `<div class="ai-res mt-s"><div class="ai-row"><div><b>자동 제작 문서: ${esc(m.autoDoc.title)}</b><p class="tiny muted mt-xs">${esc(m.autoDoc.summary || '')}</p></div>${writable.length ? `<button type="button" class="btn sm primary" data-chat-regdoc="${idx}">${I('save', 'xs')} 문서함에 바로 등록</button>` : ''}</div></div>` : ''}
           ${m.docJobs?.length ? `<div class="ai-res mt-s">${m.docJobs.map((j) => { const cur = (WD.db.aiJobs || []).find((x) => x.id === j.job_id); const st = cur && WD.docai ? (WD.docai.JOB_STATUS[cur.status] || [cur.status, 'tag']) : [j.status, 'tag warn']; return `<div class="ai-row"><div><b>${esc(j.intent)} · ${esc(j.title || '')}</b><p class="tiny muted mt-xs">검토 ${j.score}점${j.high_risk ? ` · 위험 ${j.high_risk}건` : ''} · 원본은 그대로, 승인해야 반영됩니다.</p></div><div class="row gap-s wrap"><span class="${st[1]}">${esc(st[0])}</span><a class="btn sm primary" href="#/ai?tab=docai&job=${esc(j.job_id)}">${I('eye', 'xs')} 결과 보기 · 승인</a></div></div>`; }).join('')}</div>` : ''}
-          ${m.role === 'model' ? `<div class="ai-msg-actions">
-            <button type="button" class="btn sm ghost" data-copy-msg="${idx}">복사</button>
-            ${writable.length ? `<button type="button" class="btn sm ghost" data-save-msg="${idx}">${I('doc', 'xs')} 문서함에 저장</button>` : ''}
+          ${m.role === 'model' ? `<div class="ai-msg-actions" style="align-items:flex-start;flex-wrap:wrap">
+            ${isFileMsg(m) ? '' : `<button type="button" class="btn sm ghost" data-copy-msg="${idx}">복사</button>
+            ${writable.length ? `<button type="button" class="btn sm ghost" data-save-msg="${idx}">${I('doc', 'xs')} 문서함에 저장</button>` : ''}`}
+            ${fileMenuHTML(idx, m)}
           </div>` : ''}
         </div>`).join('');
       logEl.scrollTop = logEl.scrollHeight;
@@ -293,6 +349,18 @@
         await copyText(msg.text);
         WD.ui.toast('답변을 복사했습니다.');
       }));
+      logEl.querySelectorAll('[data-file-fmt]').forEach((b) => b.addEventListener('click', async () => {
+        if (b.disabled) return;
+        const [i, f] = b.dataset.fileFmt.split(':');
+        const old = b.innerHTML; b.disabled = true; b.textContent = '만드는 중…';
+        try { await exportMsg(+i, f); } catch (e) { WD.ui.toast('파일 만들기 실패: ' + e.message, 'error'); } finally { b.disabled = false; b.innerHTML = old; }
+      }));
+      logEl.querySelectorAll('[data-file-again]').forEach((b) => b.addEventListener('click', async () => {
+        const i = +b.dataset.fileAgain; const f = messages[i]?.fileOut?.fmt || 'pdf';
+        b.disabled = true;
+        try { await exportMsg(i, f); } catch (e) { WD.ui.toast('파일 만들기 실패: ' + e.message, 'error'); } finally { b.disabled = false; }
+      }));
+      logEl.querySelectorAll('[data-file-req]').forEach((b) => b.addEventListener('click', () => { const [i, f] = b.dataset.fileReq.split(':'); requestApproval(+i, f); }));
       logEl.querySelectorAll('[data-attach-for]').forEach((b) => b.addEventListener('click', () => {
         const lr = messages[+b.dataset.attachFor]?.linkReport;
         if (lr?.links?.length && !chatInput.value.trim()) chatInput.value = lr.links.map((l) => l.url).join('\n') + '\n캡처 수치까지 넣어 다시 분석해 줘';
@@ -317,9 +385,11 @@
           WD.app.go(`#/doc/${d.id}`);
           return;
         }
-        const html = msg.text.split(/\n+/).map((p) => `<p>${esc(p)}</p>`).join('');
+        let html = msg.text.split(/\n+/).map((p) => `<p>${esc(p)}</p>`).join('');
+        let saveTitle = `AI 답변 정리 ${WD.ymd()}`;
+        try { if (WD.fmtxPlus) { const mdl = modelOf(+b.dataset.saveMsg); html = mdl.html || html; saveTitle = mdl.title || saveTitle; } } catch (e) { /* 기본 저장 */ }
         const d = WD.wf.createDoc({
-          title: `AI 답변 정리 ${WD.ymd()}`,
+          title: saveTitle,
           kind: 'doc',
           folderId: writable[0].id,
           content: html,
@@ -410,8 +480,18 @@
       logEl.scrollTop = logEl.scrollHeight;
 
       try {
-        // 링크 분석·문서화: URL 또는 캡처 이미지가 있으면 우선 처리 (한 줄 문서 AI·SNS보다 먼저)
+        // 파일 형식 요청 판별: "방금 거 pdf로" → LLM 없이 직전 답변을 바로 파일로 / "보고서 PPT로 써줘" → 답변 후 자동 파일
         const linkUrls = WD.linkreader ? WD.linkreader.extractUrls(text) : [];
+        const prevIdx = srcIdxFrom(messages.length - 2);
+        const fileReq = WD.fmtxPlus && WD.fmtx ? WD.fmtxPlus.chatIntent(text, { hasPrev: prevIdx >= 0 }) : null;
+        let pendingExport = null;
+        if (fileReq) { try { WD.fmtx.consumeCmd?.(); } catch (e) { /* noop */ } }
+        if (fileReq?.direct && !imgs.length && !linkUrls.length) {
+          if (prevIdx >= 0) { loader.remove(); await exportMsg(prevIdx, fileReq.fmt, { announce: true }); return; }
+          messages.push({ role: 'model', text: `어떤 내용을 ${fmtLabel(fileReq.fmt)} 파일로 만들까요? 내용(예: "양주 바우처 안내문 써줘 ${fmtLabel(fileReq.fmt)}로")을 함께 적어 주시면 답변을 만든 뒤 바로 파일로 드려요.`, fileAsk: true });
+          saveChat(); renderChat(); return;
+        }
+        // 링크 분석·문서화: URL 또는 캡처 이미지가 있으면 우선 처리 (한 줄 문서 AI·SNS보다 먼저)
         if (WD.linkreader && (linkUrls.length || imgs.length)) {
           let firstAt = 0;
           const t0l = performance.now();
@@ -422,17 +502,18 @@
           } });
           messages.push({ role: 'model', text: lr.md, linkReport: { title: lr.title, oneLine: lr.oneLine, links: lr.links, needLoginNoImg: lr.needLoginNoImg, images: lr.images }, model: `${lr.model || ''}${lr.cached ? ' · 캐시' : ` · ${((performance.now() - t0l) / 1000).toFixed(1)}초`}` });
           saveChat(); renderChat();
+          if (fileReq) await exportMsg(messages.length - 1, fileReq.fmt, { announce: true });
           return;
         }
-        const isSns = /(블로그|인스타|포스팅|피드).*(작성|써|올려|업로드|만들)/.test(text);
-        const isAutoDoc = !isSns && /(문서|보고서|공문|안내문|회의록|계획서|가정통신문).*(작성|만들|제작|생성)/.test(text);
+        const isSns = !fileReq && /(블로그|인스타|포스팅|피드).*(작성|써|올려|업로드|만들)/.test(text);
+        const isAutoDoc = !isSns && !fileReq && /(문서|보고서|공문|안내문|회의록|계획서|가정통신문).*(작성|만들|제작|생성)/.test(text);
         // 한 줄 문서 AI 에이전트: @문서 지정 · 문서 작성/수정/검토 요청 · 직전 초안 후속 요청 → 도구 호출(검토 필요 초안만 생성)
         const DOCW = /(문서|보고서|공문|안내문|회의록|계획서|가정통신문|정산서|정산표|일정표|기안|품의|출석부|시트|표)/;
         const VERB = /(작성|만들|제작|생성|써\s*줘|고쳐|수정|바꿔|변경|맞춰|검토|점검|대조|확인해|다듬|줄여|늘려|추가해|빼\s*줘)/;
         const lastDocMsg = [...messages].reverse().find((m) => m.role === 'model');
         const recentJobIds = messages.filter((m) => m.docJobs).flatMap((m) => m.docJobs.map((j) => j.job_id)).slice(-5);
         const isFollowDoc = !!(lastDocMsg?.docJobs?.length && /(그거|그\s*문서|방금|아까|더|좀|다시|짧게|길게|표로|말투|고쳐|바꿔|추가|빼)/.test(text));
-        const isDocAi = !isSns && !!WD.docai?.agent && (/@\S/.test(text) || (DOCW.test(text) && VERB.test(text)) || isFollowDoc);
+        const isDocAi = !isSns && !!WD.docai?.agent && !(fileReq && !/@\S/.test(text)) && (/@\S/.test(text) || (DOCW.test(text) && VERB.test(text)) || isFollowDoc);
         if (isDocAi) {
           try {
             loader.innerHTML = `<div class="ai-loading">${I('refresh', 'spin')} <span>한 줄 문서 AI가 문서를 찾고 초안을 만드는 중…</span></div>`;
@@ -458,16 +539,26 @@
         } else {
           let firstAt = 0;
           const t0c = performance.now();
-          const res = await WD.gemini.chat({ messages, thinking, useCompanyContext, user: u, onText: (t) => {
+          const res = await WD.gemini.chat({ messages: messages.filter((m) => !isFileMsg(m)), thinking, useCompanyContext, user: u, fileFormat: fileReq ? fmtLabel(fileReq.fmt) : '', onText: (t) => {
             if (!firstAt) firstAt = performance.now();
             loader.innerHTML = `<div class="ai-msg-meta"><b>우리두리 AI</b><span class="tag">답하는 중</span></div><div class="ai-msg-body">${formatMdLight(t)}<span class="ai-caret"></span></div>`;
             logEl.scrollTop = logEl.scrollHeight;
           } });
           res.model = `${res.model} · ${((performance.now() - t0c) / 1000).toFixed(1)}초`;
-          messages.push({ role: 'model', text: res.text, thoughts: res.thoughts, model: res.model });
+          // "PDF는 못 만든다 / 복사해서 붙여넣으라" 같은 거절 문구는 지우고 실제 파일로 대체
+          const cleaned = WD.fmtxPlus ? WD.fmtxPlus.stripRefusal(res.text) : { text: res.text, hit: false, fmt: null };
+          const autoFmt = fileReq?.fmt || (cleaned.hit ? cleaned.fmt || WD.fmtx?.detect?.(text) || 'pdf' : null);
+          if (cleaned.hit && cleaned.text.replace(/\s/g, '').length < 40) {
+            if (prevIdx >= 0) pendingExport = { idx: prevIdx, fmt: autoFmt };
+            else messages.push({ role: 'model', text: `어떤 내용을 ${fmtLabel(autoFmt)} 파일로 만들까요? 내용을 함께 적어 주시면 바로 파일로 드려요.`, fileAsk: true });
+          } else {
+            messages.push({ role: 'model', text: cleaned.text, thoughts: res.thoughts, model: res.model });
+            if (autoFmt) pendingExport = { idx: messages.length - 1, fmt: autoFmt };
+          }
         }
         saveChat();
         renderChat();
+        if (pendingExport) await exportMsg(pendingExport.idx, pendingExport.fmt, { announce: true });
       } catch (err) {
         loader.remove();
         WD.ui.toast(err.message, 'error');
