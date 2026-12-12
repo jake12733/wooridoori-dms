@@ -128,9 +128,35 @@
   }
 
   /* ---------------- 작업 파일 검증 ---------------- */
+  function normalizeTask(t) {
+    if (!t || typeof t !== 'object' || Array.isArray(t)) return t;
+    const o = { ...t };
+    const c = o.content;
+    if (c && typeof c === 'object' && !Array.isArray(c) && typeof c.value === 'string') o.content = c.value;
+    if (o.type === 'sns_draft' && (o.content == null || (typeof o.content === 'string' && !o.content.trim()))) {
+      const ig = o.instagram && typeof o.instagram === 'object' && !Array.isArray(o.instagram) ? o.instagram : {};
+      const cap = typeof ig.caption === 'string' ? ig.caption.trim() : '';
+      const slides = Array.isArray(ig.slides) ? ig.slides.map((s) => String(s == null ? '' : s).trim()).filter(Boolean) : [];
+      const tags = Array.isArray(ig.hashtags) ? ig.hashtags.map((h) => String(h == null ? '' : h).trim().replace(/^#*/, '#')).filter((h) => h.length > 1) : [];
+      if (cap || slides.length || tags.length) {
+        const parts = [];
+        const ttl = String(o.title || '').trim();
+        if (ttl) parts.push('# ' + ttl);
+        if (cap) parts.push(cap);
+        if (slides.length) parts.push('## 카드뉴스 문구\n' + slides.map((s, i) => (i + 1) + '. ' + s).join('\n'));
+        if (tags.length) parts.push(tags.join(' '));
+        o.content = parts.join('\n\n');
+      }
+    }
+    return o;
+  }
+
   function validate(t) {
     const err = (m) => { throw new Error(m); };
     if (!t || typeof t !== 'object' || Array.isArray(t)) err('JSON 객체가 아닙니다.');
+    // 정규화 (검사 전): PowerShell 등에서 content가 {"value":"…마크다운…"} 객체로 오는 경우 문자열로 풀고,
+    // sns_draft 본문이 비어 있으면 instagram 캡션·카드 문구·해시태그로 마크다운 본문을 만든다. 그 밖의 객체는 아래 검사에서 오류.
+    t = normalizeTask(t);
     if (t.v !== 1) err('지원하지 않는 스키마 버전입니다 (v:1 필요).');
     if (typeof t.id !== 'string' || !/^[\w.-]{1,80}$/.test(t.id)) err('id는 영문·숫자·_.- 1~80자여야 합니다.');
     if (!TYPES.includes(t.type)) err('type은 ' + TYPES.join(' | ') + ' 중 하나여야 합니다.');
