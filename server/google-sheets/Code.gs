@@ -201,7 +201,43 @@ function rHeartbeat_() {
   return null;
 }
 function rHbFrom_(req, now) {
-  return { host: String(req.host || ''), opct: !!req.opct, queues: req.queues || {}, running: Array.isArray(req.running) ? req.running.slice(0, 20) : [], version: String(req.version || ''), at: String(req.at || now), receivedAt: now };
+  return { host: String(req.host || ''), opct: !!req.opct, queues: req.queues || {}, running: Array.isArray(req.running) ? req.running.slice(0, 20) : [], version: String(req.version || ''), mode: String(req.mode || ''), at: String(req.at || now), receivedAt: now };
+}
+
+/** 24시간 클라우드 실행기(GitHub Actions) 깨우기. 스크립트 속성 GH_TOKEN, GH_REPO 필요. 결과: ok | skipped-recent | no-config | HTTP nnn | error */
+function rDispatch_(id, force) {
+  var P = PropertiesService.getScriptProperties();
+  var tok = P.getProperty('GH_TOKEN'), repo = P.getProperty('GH_REPO');
+  if (!tok || !repo) return 'no-config';
+  var last = Number(P.getProperty('GH_LAST_DISPATCH') || 0);
+  if (!force && Date.now() - last < 60000) return 'skipped-recent';
+  try {
+    var res = UrlFetchApp.fetch('https://api.github.com/repos/' + repo + '/dispatches', {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      headers: { Authorization: 'Bearer ' + tok, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+      payload: JSON.stringify({ event_type: 'wd-request', client_payload: { id: String(id || '') } })
+    });
+    var c = res.getResponseCode();
+    if (c === 204) { P.setProperty('GH_LAST_DISPATCH', String(Date.now())); return 'ok'; }
+    return 'HTTP ' + c;
+  } catch (e) { return 'error: ' + String((e && e.message) || e).slice(0, 120); }
+}
+
+/** 5분마다(시간 트리거): 3분 넘게 queued 인 요청이 있으면 실행기를 다시 깨움(연속 요청 사이에 끼어 놓친 경우 대비) */
+function relayWatchdog() {
+  var cut = new Date(Date.now() - 3 * 60000).toISOString();
+  var stale = rList_('requests').filter(function (x) { var m = rMeta_(x.data); return m.state === 'queued' && String(m.updatedAt || '') < cut; });
+  if (!stale.length) return 'none';
+  var P = PropertiesService.getScriptProperties();
+  if (Date.now() - Number(P.getProperty('GH_LAST_DISPATCH') || 0) < 3 * 60000) return 'recent';
+  var d = rDispatch_('watchdog', true); Logger.log('watchdog kick: ' + d + ' (' + stale.length + '건)'); return d;
+}
+
+/** 편집기에서 1회 실행: relayWatchdog 5분 트리거 설치(중복 설치 방지) */
+function installRelayTrigger() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'relayWatchdog') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('relayWatchdog').timeBased().everyMinutes(5).create();
+  Logger.log('relayWatchdog 5분 트리거 설치됨');
 }
 
 function relay_(req) {
@@ -215,8 +251,12 @@ function relay_(req) {
         var id = rId_(r);
         if (rGet_('requests', id)) return { ok: true, id: id, duplicate: true };
         rMeta_(r).state = 'queued'; r._relay.updatedAt = now;
+        r._relay.dispatch = rDispatch_(id, false);
         rPut_('requests', id, r); rBump_('IN');
-        return { ok: true, id: id, state: 'queued' };
+        return { ok: true, id: id, state: 'queued', dispatch: r._relay.dispatch };
+      }
+      case 'relay_kick': {
+        return { ok: true, dispatch: rDispatch_(String(req.id || 'kick'), true) };
       }
       case 'relay_pull': {
         if (req.heartbeat && typeof req.heartbeat === 'object') rSaveHb_(rHbFrom_(req.heartbeat, now));
