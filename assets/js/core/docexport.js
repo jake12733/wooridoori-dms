@@ -141,19 +141,24 @@
   let skeletonP = null;
   const skeleton = () => (skeletonP = skeletonP || fetch('assets/hwpx/skeleton.json?v=20261213b').then((r) => { if (!r.ok) throw new Error('한글 양식 골격을 불러오지 못했습니다.'); return r.json(); }).catch((e) => { skeletonP = null; throw e; }));
   const TEXT_W = 42520; // A4 폭 59528 - 좌우 여백 8504*2 (HWPUNIT)
-  function patchHeader(h) {
+  /* 서식 카드(WD.style): 카드가 있을 때만 적용, 없으면 기존 값 그대로 */
+  function styleT(m) {
+    try { const S = window.WD && WD.style; if (!S || (S.enabled && !S.enabled()) || !(S.list && S.list().length)) return null; return S.theme(m); } catch (e) { return null; }
+  }
+  const sHex = (v, d) => { const s = String(v || '').replace(/^#/, '').toUpperCase(); return /^[0-9A-F]{6}$/.test(s) ? s : d; };
+  function patchHeader(h, T) {
     // 글자 모양 추가: 7 제목(16pt 굵게) 8 소제목(12pt 굵게) 9 본문 굵게 10 표 머리글(굵게)
     const base = (h.match(/<hh:charPr id="0"[\s\S]*?<\/hh:charPr>/) || [])[0];
     const pBase = (h.match(/<hh:paraPr id="0"[\s\S]*?<\/hh:paraPr>/) || [])[0];
     const bBase = (h.match(/<hh:borderFill id="2"[\s\S]*?<\/hh:borderFill>/) || [])[0];
     if (!base || !pBase || !bBase) throw new Error('한글 양식 골격이 올바르지 않습니다.');
-    const cp = (id, height, bold) => base.replace('id="0"', `id="${id}"`).replace(/height="\d+"/, `height="${height}"`).replace(/(<hh:offset [^>]*\/>)/, bold ? '$1<hh:bold/>' : '$1');
-    const charAdd = [cp(7, 1600, true), cp(8, 1200, true), cp(9, 1000, true), cp(10, 1000, true)].join('');
+    const cp = (id, height, bold, color) => base.replace('id="0"', `id="${id}"`).replace(/height="\d+"/, `height="${height}"`).replace(/textColor="[^"]*"/, (x) => color ? `textColor="#${color}"` : x).replace(/(<hh:offset [^>]*\/>)/, bold ? '$1<hh:bold/>' : '$1');
+    const charAdd = T ? [cp(7, Math.round(T.title.size * 100), T.title.bold !== false, sHex(T.title.color)), cp(8, Math.round(T.h2.size * 100), T.h2.bold !== false, sHex(T.h2.color)), cp(9, Math.round(T.body.size * 100), true, sHex(T.body.color)), cp(10, Math.round(T.th.size * 100), T.th.bold !== false, sHex(T.th.color))].join('') : [cp(7, 1600, true), cp(8, 1200, true), cp(9, 1000, true), cp(10, 1000, true)].join('');
     const pp = (id, align, prev, next) => pBase.replace('id="0"', `id="${id}"`).replace(/horizontal="\w+"/, `horizontal="${align}"`).replace(/<hc:prev value="0"/g, `<hc:prev value="${prev}"`).replace(/<hc:next value="0"/g, `<hc:next value="${next}"`);
     const paraAdd = [pp(20, 'CENTER', 0, 1400), pp(21, 'LEFT', 1000, 400), pp(22, 'CENTER', 0, 0), pp(23, 'RIGHT', 0, 0), pp(24, 'LEFT', 0, 0)].join('');
     const solid = (s) => s.replace(/<hh:(left|right|top|bottom)Border type="NONE" width="[^"]*"/g, '<hh:$1Border type="SOLID" width="0.12 mm"');
     const bf3 = solid(bBase.replace('id="2"', 'id="3"'));
-    const bf4 = solid(bBase.replace('id="2"', 'id="4"')).replace(/faceColor="[^"]*"/, 'faceColor="#E8EEF5"');
+    const bf4 = solid(bBase.replace('id="2"', 'id="4"')).replace(/faceColor="[^"]*"/, `faceColor="#${T ? sHex(T.th.fill, 'E8EEF5') : 'E8EEF5'}"`);
     const bump = (xml, tag, add) => xml.replace(new RegExp(`<hh:${tag} itemCnt="(\\d+)"`), (m0, n) => `<hh:${tag} itemCnt="${+n + add}"`);
     let out = h;
     out = bump(out, 'charProperties', 4).replace('</hh:charProperties>', charAdd + '</hh:charProperties>');
@@ -197,7 +202,7 @@
     zip.file('mimetype', sk.mimetype || 'application/hwp+zip', { compression: 'STORE' });
     const f = sk.files;
     zip.file('version.xml', f['version.xml']);
-    zip.file('Contents/header.xml', patchHeader(f['Contents/header.xml']));
+    zip.file('Contents/header.xml', patchHeader(f['Contents/header.xml'], styleT(m)));
     zip.file('Contents/section0.xml', hwpxSection(f['Contents/section0.xml'], m));
     zip.file('Preview/PrvText.txt', m.blocks.filter((b) => b.text).slice(0, 40).map((b) => b.text).join('\r\n').slice(0, 1000));
     zip.file('settings.xml', f['settings.xml']);
@@ -213,21 +218,23 @@
    * ===================================================================== */
   async function toDocx(m) {
     await loadScript(LIB.jszip);
-    const R = (t, { b = false, sz = 22 } = {}) => `<w:r><w:rPr><w:rFonts w:ascii="Malgun Gothic" w:hAnsi="Malgun Gothic" w:eastAsia="맑은 고딕"/>${b ? '<w:b/>' : ''}<w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr><w:t xml:space="preserve">${xesc(t)}</w:t></w:r>`;
-    const P = (t, { align = 'left', b = false, sz = 22, after = 80, before = 0 } = {}) => `<w:p><w:pPr><w:spacing w:before="${before}" w:after="${after}"/>${align !== 'left' ? `<w:jc w:val="${align === 'center' ? 'center' : 'right'}"/>` : ''}</w:pPr>${t ? R(t, { b, sz }) : ''}</w:p>`;
+    const T = styleT(m); const FF = T ? T.font.family : 'Malgun Gothic', FE = T ? (T.font.eastAsia || T.font.family) : '맑은 고딕';
+    const COLOR = (c) => (T && c && sHex(c) && sHex(c) !== '000000') ? `<w:color w:val="${sHex(c)}"/>` : '';
+    const R = (t, { b = false, sz = 22, c = '' } = {}) => `<w:r><w:rPr><w:rFonts w:ascii="${FF}" w:hAnsi="${FF}" w:eastAsia="${FE}"/>${b ? '<w:b/>' : ''}${COLOR(c)}<w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr><w:t xml:space="preserve">${xesc(t)}</w:t></w:r>`;
+    const P = (t, { align = 'left', b = false, sz = 22, after = 80, before = 0, c = '' } = {}) => `<w:p><w:pPr><w:spacing w:before="${before}" w:after="${after}"/>${align !== 'left' ? `<w:jc w:val="${align === 'center' ? 'center' : 'right'}"/>` : ''}</w:pPr>${t ? R(t, { b, sz, c }) : ''}</w:p>`;
     const tbl = (rows) => {
       const C = Math.max(...rows.map((r) => r.length)); const w = Math.floor(9638 / C);
-      return `<w:tbl><w:tblPr><w:tblW w:w="9638" w:type="dxa"/><w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((k) => `<w:${k} w:val="single" w:sz="4" w:space="0" w:color="808080"/>`).join('')}</w:tblBorders><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${Array.from({ length: C }, () => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>${rows.map((r, ri) => `<w:tr>${ri === 0 ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}${Array.from({ length: C }, (_, ci) => { const v = r[ci] ?? ''; return `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${ri === 0 ? '<w:shd w:val="clear" w:color="auto" w:fill="E8EEF5"/>' : ''}<w:vAlign w:val="center"/></w:tcPr>${P(v, { align: ri === 0 ? 'center' : num(v) !== null ? 'right' : 'left', b: ri === 0 || isTotalRow(r), sz: 20, after: 0 })}</w:tc>`; }).join('')}</w:tr>`).join('')}</w:tbl>`;
+      return `<w:tbl><w:tblPr><w:tblW w:w="9638" w:type="dxa"/><w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((k) => `<w:${k} w:val="single" w:sz="4" w:space="0" w:color="${T ? sHex(T.table.border, '808080') : '808080'}"/>`).join('')}</w:tblBorders><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${Array.from({ length: C }, () => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>${rows.map((r, ri) => `<w:tr>${ri === 0 ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}${Array.from({ length: C }, (_, ci) => { const v = r[ci] ?? ''; return `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${ri === 0 ? `<w:shd w:val="clear" w:color="auto" w:fill="${T ? sHex(T.th.fill, 'E8EEF5') : 'E8EEF5'}"/>` : ''}<w:vAlign w:val="center"/></w:tcPr>${P(v, { align: ri === 0 ? 'center' : num(v) !== null ? 'right' : 'left', b: ri === 0 || isTotalRow(r), sz: T ? Math.round((ri === 0 ? T.th.size : T.td.size) * 2) : 20, after: 0, c: T ? (ri === 0 ? T.th.color : T.td.color) : '' })}</w:tc>`; }).join('')}</w:tr>`).join('')}</w:tbl>`;
     };
-    const body = m.blocks.map((b) => b.t === 'h' ? P(b.text, { align: b.level === 1 ? 'center' : 'left', b: true, sz: b.level === 1 ? 32 : 24, before: b.level === 1 ? 0 : 200, after: b.level === 1 ? 280 : 100 }) : b.t === 'li' ? P(`${b.ordered ? b.n + '.' : '•'} ${b.text}`) : b.t === 'table' ? tbl(b.rows) + P('') : P(b.text, { align: b.align || 'left', b: b.bold })).join('');
+    const body = m.blocks.map((b) => b.t === 'h' ? P(b.text, { align: b.level === 1 ? (T ? String(T.title.align || 'center').toLowerCase() : 'center') : 'left', b: true, c: T ? (b.level === 1 ? T.title.color : T.h2.color) : '', sz: T ? Math.round((b.level === 1 ? T.title.size : T.h2.size) * 2) : b.level === 1 ? 32 : 24, before: b.level === 1 ? 0 : 200, after: b.level === 1 ? 280 : 100 }) : b.t === 'li' ? P(`${b.ordered ? b.n + '.' : '•'} ${b.text}`) : b.t === 'table' ? tbl(b.rows) + P('') : P(b.text, { align: b.align || 'left', b: b.bold })).join('');
     const NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
     const zip = new window.JSZip();
     zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>');
     zip.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>');
     zip.file('word/_rels/document.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
-    zip.file('word/styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Malgun Gothic" w:hAnsi="Malgun Gothic" w:eastAsia="맑은 고딕" w:cs="Malgun Gothic"/><w:sz w:val="22"/><w:lang w:val="en-US" w:eastAsia="ko-KR"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="80" w:line="300" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`);
+    zip.file('word/styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="${FF}" w:hAnsi="${FF}" w:eastAsia="${FE}" w:cs="${FF}"/><w:sz w:val="${T ? Math.round(T.body.size * 2) : 22}"/><w:lang w:val="en-US" w:eastAsia="ko-KR"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="80" w:line="300" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`);
     zip.file('docProps/core.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>${xesc(m.title)}</dc:title><dc:creator>Wooridoori DMS</dc:creator></cp:coreProperties>`);
-    zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NS}><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1418" w:right="1134" w:bottom="1418" w:left="1134" w:header="851" w:footer="851" w:gutter="0"/></w:sectPr></w:body></w:document>`);
+    zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NS}><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="${T ? Math.round(T.page.marginMm.top * 56.7) : 1418}" w:right="${T ? Math.round(T.page.marginMm.right * 56.7) : 1134}" w:bottom="${T ? Math.round(T.page.marginMm.bottom * 56.7) : 1418}" w:left="${T ? Math.round(T.page.marginMm.left * 56.7) : 1134}" w:header="851" w:footer="851" w:gutter="0"/></w:sectPr></w:body></w:document>`);
     return zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
   }
 
@@ -260,6 +267,8 @@
     });
   }
   async function toXlsx(m) {
+    const T = styleT(arguments[0]); const XB = 'FF' + (T ? sHex(T.table.border, '999999') : '999999'), XH = 'FF' + (T ? sHex(T.th.fill, 'E8EEF5') : 'E8EEF5'), XT = 'FF' + (T ? sHex(T.table.totalFill, 'F5F5F5') : 'F5F5F5');
+    const XF = (bold, c, sz) => T ? { bold, name: T.font.family, size: sz, color: { argb: 'FF' + sHex(c, '000000') } } : { bold: true };
     await loadScript(LIB.exceljs);
     const wb = new window.ExcelJS.Workbook(); wb.creator = 'Wooridoori DMS'; wb.created = new Date();
     sheetsFor(m).forEach((s) => {
@@ -268,10 +277,11 @@
         const cell = ws.getCell(ri + 1, ci + 1);
         cell.value = c.f ? { formula: c.f, result: c.v ?? undefined } : c.v;
         if (c.numFmt || c.f) cell.numFmt = c.numFmt || '#,##0';
-        cell.border = { top: { style: 'thin', color: { argb: 'FF999999' } }, left: { style: 'thin', color: { argb: 'FF999999' } }, bottom: { style: 'thin', color: { argb: 'FF999999' } }, right: { style: 'thin', color: { argb: 'FF999999' } } };
+        cell.border = { top: { style: 'thin', color: { argb: XB } }, left: { style: 'thin', color: { argb: XB } }, bottom: { style: 'thin', color: { argb: XB } }, right: { style: 'thin', color: { argb: XB } } };
         cell.alignment = { vertical: 'middle', wrapText: true, horizontal: ri === 0 ? 'center' : typeof c.v === 'number' || c.f ? 'right' : 'left' };
-        if (ri === 0) { cell.font = { bold: true }; cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE8EEF5' } }; }
-        else if (isTotalRow(s.rows[ri])) { cell.font = { bold: true }; cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F5F5' } }; }
+        if (ri === 0) { cell.font = XF(T ? T.th.bold !== false : true, T && T.th.color, T && T.th.size); cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: XH } }; }
+        else if (isTotalRow(s.rows[ri])) { cell.font = XF(true, T && T.td.color, T && T.td.size); cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: XT } }; }
+        else if (T) { cell.font = XF(false, T.td.color, T.td.size); }
       }));
       const C = Math.max(1, ...s.rows.map((r) => r.length));
       for (let ci = 0; ci < C; ci++) {
