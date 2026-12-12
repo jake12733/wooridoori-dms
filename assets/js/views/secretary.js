@@ -94,11 +94,28 @@
   const cloudOn = () => { try { return !!WD.opct?.cloudOn?.(); } catch (e) { return false; } };
   async function relay(action, body = {}) {
     if (!cloudOn()) throw new Error('24시간 서버(구글 시트 연결)가 연결되어 있지 않습니다. AI 학습 센터 → 자동화·연결에서 먼저 연결해 주세요.');
+    if (action === 'relay_exec' || action === 'relay_exec_cleanup') { const k = approveKey(); if (!k) throw new Error('승인 키를 먼저 넣어 주세요 (AI 비서 화면 오른쪽 위 [승인 키]).'); body = { ...body, approveKey: k }; }
     const r = await WD.fmtx.gsCall({ action, ...body });
+    if (r && r.ok === false && r.error === 'approve-key') throw new Error('승인 키가 맞지 않습니다. [승인 키]에서 다시 넣어 주세요.');
     if (r && r.ok === false) throw new Error(r.error === 'unknown action' || /unknown|지원하지/.test(String(r.error)) ? '우체통이 아직 이 기능(' + action + ')을 지원하지 않습니다. 서버 업데이트 후 다시 시도해 주세요.' : String(r.error || '실패'));
     return r || {};
   }
-  const who = (u) => ({ role: u.realRole || u.role, roleLabel: WD.ROLE_LABEL?.[u.realRole || u.role] || u.role, name: u.name });
+  const who = (u) => { const code = u.realRole || u.role; return { role: WD.ROLE_LABEL?.[code] || code, code, roleLabel: WD.ROLE_LABEL?.[code] || code, name: u.name }; };
+  /* 승인 키: 이 브라우저에만 저장 (우체통 relay_exec 은 승인 키 없이는 거부) */
+  const AK = 'wd_sec_approve_key';
+  const approveKey = () => { try { return localStorage.getItem(AK) || ''; } catch (e) { return ''; } };
+  function keyModal(u) {
+    if (!WD.isTop(u)) return WD.ui.toast('승인 키는 대표·관리자만 설정할 수 있습니다.', 'error');
+    const has = !!approveKey();
+    WD.ui.modal({ title: 'AI 비서 승인 키', okText: '저장',
+      body: `<p class="muted">구글 우체통이 실제 실행(장부 확정·메일 발송·일정 등록)을 허락하는 열쇠입니다. 관리자가 받은 <b>[AI 비서 승인 키]</b>를 붙여 넣어 주세요. 이 브라우저에만 저장되고 서버·AI에는 보내지 않습니다.</p>
+        <label class="fld"><span>현재</span><input disabled value="${has ? '●●●●●●●● (저장됨)' : '없음'}"></label>
+        <label class="fld"><span>새 승인 키</span><input type="password" data-ak autocomplete="off" placeholder="붙여 넣기"></label>
+        ${has ? '<label class="chk"><input type="checkbox" data-ak-del> 이 브라우저에서 승인 키 지우기</label>' : ''}`,
+      onOk: (w) => { if (w.querySelector('[data-ak-del]')?.checked) { localStorage.removeItem(AK); WD.ui.toast('승인 키를 지웠습니다.'); return; }
+        const v = (w.querySelector('[data-ak]')?.value || '').trim(); if (!v) throw new Error('승인 키를 붙여 넣어 주세요.'); if (v.length < 8) throw new Error('승인 키 형식이 맞지 않습니다.');
+        localStorage.setItem(AK, v); WD.ui.toast('승인 키를 저장했습니다.'); setTimeout(rerender, 100); } });
+  }
   function resultsOf(r) {
     const a = r.steps || r.results || r.exec?.steps || r.status?.steps || [];
     if (Array.isArray(a)) return a;
@@ -120,12 +137,24 @@
 
   /** 단계 실행 (approve·auto). steps: [{n, action, params}] */
   async function execute(b, steps, u, editsByN = {}) {
+    if (!approveKey()) throw new Error('승인 키를 먼저 넣어 주세요 (AI 비서 화면 오른쪽 위 [승인 키]).');
     const now = new Date().toISOString();
     patch(b.id, (x) => steps.forEach((st) => { x.steps[st.n] = { ...(x.steps[st.n] || {}), status: 'running', by: who(u), at: now }; }));
     rerender();
     let r;
     try {
-      r = await relay('relay_exec', { briefId: b.id, steps: steps.map((st) => ({ n: st.n, action: st.action, params: st.params })), approvedBy: who(u), approvedAt: now });
+      const call = (list) => relay('relay_exec', { briefId: b.id, steps: list.map((st) => ({ n: st.n, action: st.action, params: st.params })), approvedBy: who(u), approvedAt: now });
+      const needIds = (st) => st.action === 'ledger.commit' && !(Array.isArray(st.params?.rowIds) && st.params.rowIds.length);
+      const first = steps.filter((st) => !needIds(st)), later = steps.filter(needIds);
+      const all = [];
+      if (first.length) { const r1 = await call(first); all.push(...resultsOf(r1)); }
+      if (later.length) {
+        const stt = await relay('relay_exec_status', { briefId: b.id });
+        const ids = resultsOf(stt).filter((x) => x.action === 'ledger.draft' && x.status === 'done').flatMap((x) => (x.result && Array.isArray(x.result.rowIds) ? x.result.rowIds : []));
+        if (!ids.length) { for (const st of later) all.push({ n: st.n, action: st.action, status: 'failed', error: '확정할 검토대기 장부 행을 찾지 못했습니다(장부 기입 단계가 먼저 끝나야 합니다).' }); }
+        else { const r2 = await call(later.map((st) => ({ ...st, params: { ...st.params, rowIds: ids } }))); all.push(...resultsOf(r2)); }
+      }
+      r = { ok: true, results: all };
     } catch (e) {
       patch(b.id, (x) => steps.forEach((st) => { x.steps[st.n] = { ...(x.steps[st.n] || {}), status: 'failed', result: s(e.message, 300), at: new Date().toISOString() }; }));
       rerender(); throw e;
@@ -223,11 +252,11 @@
     acc = acc.map((a) => ({ account: s(a.account || a.name || a['계정과목'], 30), amount: N(a.amount ?? a.expense ?? a['지출'] ?? a['금액']) })).filter((a) => a.account).sort((a, b) => b.amount - a.amount);
     let bud = r.budget?.items || (Array.isArray(r.budget) ? r.budget : null) || L.budget || [];
     bud = (Array.isArray(bud) ? bud : []).map((x) => { const bg = N(x.budget ?? x['예산액'] ?? x['예산']); const sp = N(x.spent ?? x.used ?? x['집행액'] ?? x['집행']); return { item: s(x.item || x.name || x['사업·예산항목'] || x['예산항목'], 40), budget: bg, spent: sp, rate: x.rate != null ? N(x.rate) : bg ? Math.round((sp / bg) * 100) : 0 }; }).filter((x) => x.item);
-    let items = C.items || C.list || C.recent || [];
-    items = (Array.isArray(items) ? items : []).map((c) => ({ id: s(c.id || c.threadId, 80), at: s(c.receivedAt || c.at || c['접수일시'], 40), channel: s(c.channel || c['경로'], 10), customer: s(c.customer || c['고객·기관'] || c.name, 60), type: s(c.type || c['유형'], 20), summary: s(c.summary || c['요약'], 200), status: s(c.status || c['상태'], 20), next: s(c.nextAt || c.next || c['다음조치일'], 20) }));
+    let items = C.items || C.open || C.list || C.recent || [];
+    items = (Array.isArray(items) ? items : []).map((c) => ({ id: s(c.id || c.rowId || c.threadId, 80), at: s(c.receivedAt || c.received || c.at || c['접수일시'], 40), channel: s(c.channel || c['경로'], 10), customer: s(c.customer || c['고객·기관'] || c.name, 60), type: s(c.type || c['유형'], 20), summary: s(c.summary || c['요약'], 200), status: s(c.status || c['상태'], 20), next: s(c.nextAt || c.nextDate || c.next || c['다음조치일'], 20) }));
     let bySt = C.byStatus || C.counts || {};
     if (!Object.keys(bySt).length && items.length) { bySt = {}; items.forEach((c) => { bySt[c.status || '접수'] = (bySt[c.status || '접수'] || 0) + 1; }); }
-    return { at: new Date().toISOString(), months, acc, bud, pending: N(L.pending ?? L.reviewPending ?? L['검토대기']), noReceipt: N(L.noReceipt ?? L.missingReceipt ?? L['미증빙']), recent: (L.recent || L.rows || []).slice(0, 8), consult: { bySt, items }, sns: r.sns || null, err: '' };
+    return { at: new Date().toISOString(), months, acc, bud, pending: N(L.pending ?? L.reviewPending ?? L['검토대기']), noReceipt: N(L.noReceipt ?? L.unproven ?? L.missingReceipt ?? L['미증빙']), recent: (L.recent || L.rows || []).slice(0, 8), consult: { bySt, items }, sns: r.sns || null, err: '' };
   }
   async function loadData(force) {
     if (!force) { try { const c = JSON.parse(localStorage.getItem(DATA_KEY) || 'null'); if (c && Date.now() - new Date(c.at).getTime() < 10 * 60000) return (dataCache = c); } catch (e) { /* noop */ } }
@@ -296,7 +325,7 @@
     const top = WD.isTop(u);
     const tabs = [['board', `작업 보드${pending.length ? ` <em>${pending.length}</em>` : ''}`, 'flow'], ['accounting', '회계', 'chart'], ['office', '사무', 'doc'], ['marketing', '마케팅', 'megaphone'], ['consult', '상담', 'inbox']];
     el.innerHTML = `<div class="page">
-      <div class="page-head"><div><small class="muted">회계 · 사무 · 마케팅 · 상담</small><h1>AI 비서</h1><p class="muted">한 줄로 시키면 AI가 관련 정보를 모아 분석하고, 한 장 브리핑으로 정리한 뒤 승인한 단계만 실행합니다. 발송·장부 확정·일정 등록은 승인해야만 실행되고, 이체·계약 서명은 사람이 직접 합니다.</p></div></div>
+      <div class="page-head"><div><small class="muted">회계 · 사무 · 마케팅 · 상담</small><h1>AI 비서</h1><p class="muted">한 줄로 시키면 AI가 관련 정보를 모아 분석하고, 한 장 브리핑으로 정리한 뒤 승인한 단계만 실행합니다. 발송·장부 확정·일정 등록은 승인해야만 실행되고, 이체·계약 서명은 사람이 직접 합니다.</p></div>${top ? `<div><button type="button" class="btn sm" data-sec-key>${I('lock', 'xs')} 승인 키 ${approveKey() ? '●●●●' : '<em class="t-warn">미설정</em>'}</button></div>` : ''}</div>
       <section class="card"><form class="sec-cmd" data-sec-form><input name="cmd" maxlength="2000" placeholder="${top ? '예) 이번 달 회계 정리하고 예산 넘은 항목 알려줘' : '명령은 대표·관리자만 보낼 수 있어요'}" ${top ? '' : 'disabled'} autocomplete="off"><button class="btn primary" ${top ? '' : 'disabled'}>${I('send', 'xs')} 시키기</button></form>
         <div class="sec-chips">${EXAMPLES.map((x) => `<button type="button" class="sec-chip" data-sec-ex="${esc(x)}" ${top ? '' : 'disabled'}>${esc(x)}</button>`).join('')}</div>
         <p class="tiny muted mt-s" data-sec-srv>${cloudOn() ? '☁️ 24시간 서버로 보냅니다. 보통 몇 분 안에 브리핑이 도착해요.' : '24시간 서버가 연결되어 있지 않습니다. AI 학습 센터 → 자동화·연결에서 구글 시트(우체통)를 연결해 주세요.'}</p></section>
@@ -359,8 +388,9 @@
     catch (e) { WD.ui.toast(e.message, 'error'); }
   }
   async function runAll(id, u) {
+    await refreshStatus(id);
     const b = get(id); if (!b) return;
-    const steps = b.brief.plan.filter((p) => p.gate === 'approve' && !['done', 'running', 'rejected'].includes(stepState(b, p)) && canRun(u, p)[0]);
+    const steps = b.brief.plan.filter((p) => ['approve', 'auto'].includes(p.gate) && !['done', 'running', 'rejected'].includes(stepState(b, p)) && canRun(u, p)[0]);
     if (!steps.length) return;
     const desc = steps.map((p) => `${p.n}. ${p.title || ACTION[p.action]} (${ACTION[p.action] || p.action})` + (MAIL.includes(p.action) ? `\n   → 받는 사람: ${Array.isArray(p.params.to) ? p.params.to.join(', ') : p.params.to || ''}\n   → 제목: ${p.params.subject || ''}\n   → 본문: ${String(p.params.body || '').slice(0, 200)}${String(p.params.body || '').length > 200 ? '…' : ''}` : '')).join('\n');
     if (!(await WD.ui.confirm(`승인 단계 ${steps.length}개를 모두 실행할까요?`, desc + '\n\n메일 본문을 고치려면 취소하고 해당 단계의 [승인하고 실행]을 눌러 주세요.', { okText: '모두 승인하고 실행' }))) return;
@@ -415,6 +445,7 @@
     el.querySelectorAll('[data-sec-tab]').forEach((b) => b.addEventListener('click', () => { curTab = b.dataset.secTab; render(el, u); }));
     el.querySelectorAll('[data-sec-reload]').forEach((a) => a.addEventListener('click', async (e) => { e.preventDefault(); await loadData(true); render(el, u); }));
     el.querySelector('[data-sec-consult]')?.addEventListener('click', () => consultForm(u));
+    el.querySelector('[data-sec-key]')?.addEventListener('click', () => keyModal(u));
     el.querySelectorAll('[data-sec-id]').forEach((card) => {
       const id = card.dataset.secId;
       card.querySelectorAll('[data-sec-run]').forEach((b) => b.addEventListener('click', () => runStep(id, Number(b.dataset.secRun), u)));
