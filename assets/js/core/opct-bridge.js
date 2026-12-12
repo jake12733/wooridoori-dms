@@ -324,6 +324,7 @@
           v: 1, id: j.opctId, type: j.opctType, jobId: j.id, title: j.title || j.targetTitle || '', status: j.status,
           decidedBy: j.decidedBy ? roleOf(j.decidedBy) : null, decidedAt: j.decidedAt || null,
           rejectReason: j.status === 'REJECTED' ? String(j.decisionNote || '') : '', resultDocId: j.resultDocId || null, resultVersion: j.resultVersion || null, note: j.status === 'REJECTED' ? '' : String(j.decisionNote || ''),
+          edits: await editsOf(j),
         });
         out.reported++;
       }
@@ -333,7 +334,7 @@
       const sig = dataSig(); const kbDir = await dirAt(sync, 'kb');
       let kbExists = true; try { await kbDir.getFileHandle('wooridoori-kb.json'); } catch (e) { kbExists = false; }
       if (force || !kbExists || sig !== cfg().sig || out.imported || out.reported) {
-        const snap = D().exportKbSnapshot();
+        const snap = kbSnapshot();
         await writeJson(kbDir, 'wooridoori-kb.json', snap);
         out.exported = snap.documents.length;
         WD.auditTx('OPCT_SYNC_EXPORT', { type: 'opct', name: 'wooridoori-kb.json' }, `OPCT 연결 폴더 내보내기 · 문서 ${snap.documents.length}건 · 대기 ${snap.pendingJobs.length}건`);
@@ -373,6 +374,34 @@
   if (cfg().auto && supported()) startAuto();
 
   // 승인·반려 직후 결과를 바로 outbox에 남김 (연결·권한이 있을 때만)
+  /** kb 내보내기 + 서식 카드(원본 파일·개인정보 없음) */
+  function kbSnapshot() {
+    const snap = D().exportKbSnapshot();
+    let styleCards = [];
+    try { styleCards = WD.style && WD.style.forKb ? WD.style.forKb() : []; } catch (e) { styleCards = []; }
+    return { ...snap, styleCards: Array.isArray(styleCards) ? styleCards : [] };
+  }
+  /** 학습 루프 재료: AI 초안 ↔ 사람이 승인한 최종본 차이 (요약만, 개인정보 마스킹) */
+  async function editsOf(j) {
+    try {
+      if (j.status === 'REJECTED' || !j.resultDocId) return null;
+      const dd = D(); const doc = WD.doc(j.resultDocId); if (!doc) return null;
+      const finalC = WD.latest(doc.id)?.content;
+      let draftHtml = null, draftText = '';
+      if (j.payloadId && WD.files?.get) { const b = await WD.files.get(j.payloadId); const blob = b?.blob || b; if (blob?.text) { const p = JSON.parse(await blob.text()); const r = p?.result || {}; draftHtml = r.html || null; draftText = r.kind === 'sheet' ? dd.sheetToMarkdown(r.sheet) : dd.htmlToText(r.html || ''); } }
+      if (!draftText) return null;
+      const finalText = doc.kind === 'sheet' ? dd.docPlain(doc, 20000) : dd.htmlToText(typeof finalC === 'string' ? finalC : '');
+      if (!finalText) return null;
+      // 앞뒤 공통 부분을 잘라 바뀐 구간만 요약
+      let a = 0; while (a < draftText.length && a < finalText.length && draftText[a] === finalText[a]) a++;
+      let b = 0; while (b < draftText.length - a && b < finalText.length - a && draftText[draftText.length - 1 - b] === finalText[finalText.length - 1 - b]) b++;
+      const bef = draftText.slice(a, draftText.length - b), aft = finalText.slice(a, finalText.length - b);
+      const strip = (h) => String(h || '').replace(/>[^<]*</g, '><');
+      const styleChanged = doc.kind === 'doc' && typeof finalC === 'string' && draftHtml ? strip(finalC) !== strip(draftHtml) : false;
+      const changedChars = Math.max(bef.length, aft.length);
+      return { changedChars, ratio: Math.round((changedChars / Math.max(1, draftText.length)) * 100) / 100, before: dd.maskPII(bef).slice(0, 300), after: dd.maskPII(aft).slice(0, 300), styleChanged, finalVersion: doc.version || null };
+    } catch (e) { return { error: '차이 계산 실패: ' + String(e.message || e).slice(0, 80) }; }
+  }
   function hookDecisions() {
     const d = D(); if (!d || d.__opctHooked) return; d.__opctHooked = true;
     const kick = () => setTimeout(async () => { try { if (cloudOn()) await cloudSync(); } catch (e) { /* noop */ } try { const h = await loadHandle(); if (h && WD.isTop(WD.auth.currentRaw()) && (await permission(h, false)) === 'granted') await syncNow({ handle: h }); } catch (e) { /* noop */ } }, 300);
@@ -542,10 +571,12 @@
   const cloudOn = () => { try { return !!WD.fmtx?.gsReady?.(); } catch (e) { return false; } };
   const relay = (action, body = {}) => WD.fmtx.gsCall({ action, ...body });
   const HB_ONLINE_MS = 2 * 60 * 1000;
+  const CLOUD_STALE_MS = 7 * 86400000; // 클라우드 서버: 요청 때만 켜지므로 7일 넘게 실행이 없을 때만 '확인 필요'
   function serverState(hb, nowIso) {
     if (!hb || !hb.receivedAt) return { online: false, age: null, host: '' };
     const age = Math.max(0, new Date(nowIso || Date.now()).getTime() - new Date(hb.receivedAt).getTime());
-    return { online: age < HB_ONLINE_MS && hb.at > '2000', age, host: String(hb.host || ''), opct: !!hb.opct, queues: hb.queues || {}, running: hb.running || [] };
+    const cloud = hb.mode === 'cloud';
+    return { online: cloud ? age < CLOUD_STALE_MS && hb.at > '2000' : age < HB_ONLINE_MS && hb.at > '2000', cloud, age, host: String(hb.host || ''), opct: !!hb.opct, queues: hb.queues || {}, running: hb.running || [] };
   }
   let cbusy = false;
   async function cloudSync({ force = false } = {}) {
@@ -579,6 +610,7 @@
       // ② 승인·반려 결과 → 서버 outbox (폴더 모드와 별도 표시: opctRelayReported)
       const decided = (WD.db.aiJobs || []).filter((j) => j.source === 'opct' && j.status !== 'REVIEW_NEEDED' && !j.opctRelayReported);
       for (const j of decided) outItems.push({
+        edits: await editsOf(j),
         v: 1, id: j.opctId, type: j.opctType, jobId: j.id, title: j.title || j.targetTitle || '', status: j.status,
         decidedBy: j.decidedBy ? roleOf(j.decidedBy) : null, decidedAt: j.decidedAt || null,
         rejectReason: j.status === 'REJECTED' ? String(j.decisionNote || '') : '', resultDocId: j.resultDocId || null, resultVersion: j.resultVersion || null, note: j.status === 'REJECTED' ? '' : String(j.decisionNote || ''),
@@ -589,7 +621,7 @@
       // ③ 지식 베이스: 바뀌었을 때만 (마스킹된 기존 내보내기)
       const sig = dataSig();
       if (force || sig !== c.cloudSig || out.imported || out.reported) {
-        const snap = D().exportKbSnapshot();
+        const snap = kbSnapshot();
         const r = await relay('relay_kb', { kb: snap, hash: sig });
         out.exported = snap.documents.length;
         if (!r.unchanged) WD.auditTx('OPCT_RELAY_KB', { type: 'opct', name: 'kb' }, `24시간 서버로 지식 베이스 보냄 · 문서 ${snap.documents.length}건 (마스킹)`);
@@ -718,7 +750,8 @@
       const box = q('[data-srv-state]'); if (!box || !cloudOn()) return;
       try {
         const st = await serverStatus();
-        const ago = st.age == null ? '' : st.age < 90000 ? Math.round(st.age / 1000) + '초 전' : Math.round(st.age / 60000) + '분 전';
+        const ago = st.age == null ? '' : st.age < 90000 ? Math.round(st.age / 1000) + '초 전' : st.age < 5400000 ? Math.round(st.age / 60000) + '분 전' : st.age < 172800000 ? Math.round(st.age / 3600000) + '시간 전' : Math.round(st.age / 86400000) + '일 전';
+        if (st.cloud) { box.innerHTML = (st.online ? '<span class="tag ok">☁️ 클라우드 서버</span> ' : '<span class="tag">☁️ 클라우드 서버 · 확인 필요</span> ') + WD.esc('요청하면 1~2분 안에 자동 시작' + (ago ? ' (마지막 실행 ' + ago + ')' : '') + ' · 서버 대기 ' + (st.counts.queued || 0) + '건 · 가져올 초안 ' + (st.counts.inboxPending || 0) + '건'); return; }
         box.innerHTML = (st.online ? '<span class="tag ok">🟢 온라인</span> ' : '<span class="tag">⚪ 오프라인</span> ') + WD.esc((st.host ? 'PC ' + st.host + ' · ' : '') + (ago ? '마지막 신호 ' + ago : '신호 없음') + (st.online && !st.opct ? ' · OPCT 재시작 중' : '') + ' · 서버 대기 ' + (st.counts.queued || 0) + '건 · 가져올 초안 ' + (st.counts.inboxPending || 0) + '건');
       } catch (e) { box.textContent = '상태 확인 실패: ' + e.message; }
     };
