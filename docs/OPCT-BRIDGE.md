@@ -165,3 +165,23 @@ DMS(브라우저) ◀─상태──── _sync/responses/<요청id>.json ◀�
 - DMS가 보낼 때: 명령에 "PDF로 / 한글 파일로 / 엑셀로 / 구글 시트에" 같은 말이 있으면 자동으로 채움.
 - OPCT(문서관)는 요청의 format 또는 명령 속 형식을 inbox 작업 JSON에 그대로 기록. 표는 마크다운 표로 써야 엑셀·구글 시트로 변환됨.
 - DMS에서 그 작업을 승인하면 만들어진 문서를 해당 형식으로 바로 내보냄(대표·관리자만, 감사 로그). 자세한 내용: docs/GOOGLE-SHEETS.md
+
+
+## 클라우드 모드 (24시간 서버, 2026-12-13)
+
+폴더 연결 없이도(폰 포함) 명령을 보내고 결과를 받는 방식입니다.
+
+```
+DMS(어디서든) ⇄ Google Apps Script 웹앱(server/google-sheets/Code.gs, 24시간 "우체통") ⇄ PC 릴레이(relay.mjs) ⇄ OPCT 부서들
+```
+
+- **켜는 법**: AI 학습 센터 > 자동화·연결 > "문서 파일 형식 · 구글 시트 연결"에 웹앱 주소·키를 넣으면 자동으로 켜집니다(같은 주소·키 사용). 대표·관리자만.
+- **보내기**: [🖥 OPCT로 실행] / `WD.opct.send()` → `relay_enqueue`. 폴더도 연결·허용돼 있으면 같은 id로 `_sync/requests`에도 씀(PC 릴레이는 같은 id면 건너뜀).
+- **받기**: 접속 시·60초마다 `relay_sync` → 응답 상태 갱신·알림, inbox → 기존 `importTask`로 [검토 필요] → `relay_ack`. 가져오기 오류도 ack 하고 사유를 `relay_outbox`(status ERROR)로 보고.
+- **결과 보고**: 승인·반려 → `relay_outbox` (`aiJobs[].opctRelayReported`, 폴더 모드의 `opctReported`와 별개).
+- **지식 베이스**: 바뀌었을 때만 `relay_kb` (기존 MCP 내보내기와 같은 마스킹, 대표 전용 제외).
+- **서버 상태**: 카드에 "24시간 서버 🟢 온라인/⚪ 오프라인 · 마지막 신호 · 서버 대기 n건" (`relay_status`, PC 하트비트 2분 이내면 온라인). 오프라인이어도 요청은 쌓였다가 PC가 켜지면 처리.
+- **변경 번호(seq)**: `relay_sync`/`relay_pull`에 직전 `seq`를 보내면 바뀐 게 없을 때 약 1.5초 만에 `unchanged` 응답(드라이브를 읽지 않음). `relay_pull`은 `heartbeat` 객체를 같이 받아 한 번에 처리.
+- **저장 위치**: 웹앱 계정 드라이브 "우리두리 DMS/_relay/{requests,responses,inbox,outbox,kb}" JSON 파일. 하트비트·변경 번호·폴더 id는 스크립트 속성. 30일 지난 처리 완료 항목은 `relay_cleanup`이 휴지통으로.
+- 전체 API: `_server/RELAY-API.md`(PC 작업 폴더) 또는 Code.gs `relay_()` 참고. 액션: relay_enqueue · relay_pull · relay_push · relay_sync · relay_ack · relay_outbox · relay_kb · relay_heartbeat · relay_status · relay_cleanup (+ 시험·정리용 relay_delete).
+- 감사 로그: OPCT_RELAY_REQUEST, OPCT_RELAY_IMPORT, OPCT_RELAY_KB.
