@@ -182,6 +182,7 @@
         <div class="kpi big"><small>최근 ${fin.length}개월 누적 순수익</small><b>${short(half.rev - half.exp)}원</b><span class="muted">매출 ${short(half.rev)} · 지출 ${short(half.exp)}</span></div>
       </div>
       ${WD.noticeBoardHTML(u, { manage: true })}
+      ${((n) => n ? `<a class="alert alert-info mb-s" href="#/secretary" style="display:flex;text-decoration:none">${I('sparkles')}<span><b>AI 비서 브리핑 ${n}건 대기</b> · 승인할 실행 단계가 있습니다. 눌러서 확인하세요.</span></a>` : '')(WD.secretary?.pendingCount?.() || 0)}
       <div class="dash-grid">
         <section class="card span2"><div class="card-head"><h3>${I('chart')} 매출 · 지출 · 순수익 추이</h3><a href="#/finance" class="link">상세</a></div><div class="chart-box"><canvas id="fin-chart"></canvas></div></section>
         <section class="card"><div class="card-head"><h3>${I('flow')} 결재 대기 <em class="cnt">${waiting.length}</em></h3><a href="#/workflow" class="link">전체</a></div>
