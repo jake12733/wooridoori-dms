@@ -32,7 +32,9 @@ function doPost(e) {
       case 'append': return out_(append_(req));
       case 'list': return out_(list_());
       case 'delete': return out_(remove_(req));
-      default: return out_({ ok: false, error: 'unknown action' });
+      default:
+        if (String(req.action || '').indexOf('relay_') === 0) return out_(relay_(req));
+        return out_({ ok: false, error: 'unknown action' });
     }
   } catch (err) {
     return out_({ ok: false, error: String((err && err.message) || err) });
@@ -136,4 +138,182 @@ function remove_(req) {
 
 function out_(o) {
   return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+
+/* ───────────── 24시간 릴레이 (DMS ⇄ 이 웹앱 ⇄ PC 릴레이) · docs/OPCT-BRIDGE.md, _server/RELAY-API.md ───────────── */
+var RELAY_ROOT = '_relay';
+var RELAY_ID = /^[\w.-]{1,80}$/;
+
+var RELAY_MEMO_ = {};
+var RELAY_P_ = null;
+function rProps_() { if (!RELAY_P_) RELAY_P_ = PropertiesService.getScriptProperties().getProperties(); return RELAY_P_; }
+function rSetProp_(k, v) { PropertiesService.getScriptProperties().setProperty(k, v); if (RELAY_P_) RELAY_P_[k] = v; }
+/** 변경 번호: IN = DMS→PC(요청·outbox·kb), OUT = PC→DMS(응답·inbox·ack). 같으면 빠르게 "변화 없음" 응답 */
+function rSeq_(name) { return String(rProps_()['RELAY_SEQ_' + name] || '0'); }
+function rBump_(name) { var n = String(Number(rSeq_(name)) + 1); rSetProp_('RELAY_SEQ_' + name, n); return n; }
+function rSaveHb_(hb) { rSetProp_('RELAY_HB', JSON.stringify(hb).slice(0, 8000)); }
+/** 폴더 id를 스크립트 속성에 기억해 매번 이름 검색(느림)을 하지 않음 */
+function relayFolderCached_(key, make) {
+  if (RELAY_MEMO_[key]) return RELAY_MEMO_[key];
+  var id = rProps_()['RELAY_DIR_' + key];
+  if (id) { try { var f = DriveApp.getFolderById(id); if (!f.isTrashed()) return (RELAY_MEMO_[key] = f); } catch (e) { /* 다시 찾기 */ } }
+  var made = make();
+  rSetProp_('RELAY_DIR_' + key, made.getId());
+  return (RELAY_MEMO_[key] = made);
+}
+function relayRoot_() {
+  return relayFolderCached_('root', function () { var f = folder_(); var it = f.getFoldersByName(RELAY_ROOT); return it.hasNext() ? it.next() : f.createFolder(RELAY_ROOT); });
+}
+function relayDir_(name) {
+  return relayFolderCached_(name, function () { var r = relayRoot_(); var it = r.getFoldersByName(name); return it.hasNext() ? it.next() : r.createFolder(name); });
+}
+function rRead_(file) {
+  try { return JSON.parse(file.getBlob().getDataAsString('UTF-8')); } catch (e) { return null; }
+}
+function rGet_(dir, id) {
+  var it = relayDir_(dir).getFilesByName(id + '.json');
+  if (!it.hasNext()) return null;
+  var file = it.next();
+  return { file: file, data: rRead_(file) };
+}
+function rPut_(dir, id, obj, existing) {
+  var s = JSON.stringify(obj);
+  var ex = existing || rGet_(dir, id);
+  if (ex) { ex.file.setContent(s); return ex.file; }
+  return relayDir_(dir).createFile(id + '.json', s, 'application/json');
+}
+function rList_(dir) {
+  var out = []; var it = relayDir_(dir).getFiles();
+  while (it.hasNext()) { var f = it.next(); if (f.isTrashed()) continue; var d = rRead_(f); if (d) out.push({ file: f, data: d }); }
+  return out;
+}
+function rMeta_(d) { d._relay = d._relay || {}; return d._relay; }
+function rId_(x) {
+  var id = String((x && x.id) || '');
+  if (!RELAY_ID.test(id)) throw new Error('id는 영문·숫자·_.- 1~80자여야 합니다.');
+  return id;
+}
+function rNow_() { return new Date().toISOString(); }
+function rHeartbeat_() {
+  var s = rProps_()['RELAY_HB'];
+  if (s) { try { return JSON.parse(s); } catch (e) { /* 아래 */ } }
+  return null;
+}
+function rHbFrom_(req, now) {
+  return { host: String(req.host || ''), opct: !!req.opct, queues: req.queues || {}, running: Array.isArray(req.running) ? req.running.slice(0, 20) : [], version: String(req.version || ''), at: String(req.at || now), receivedAt: now };
+}
+
+function relay_(req) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  try {
+    var now = rNow_();
+    switch (req.action) {
+      case 'relay_enqueue': {
+        var r = req.request || {};
+        var id = rId_(r);
+        if (rGet_('requests', id)) return { ok: true, id: id, duplicate: true };
+        rMeta_(r).state = 'queued'; r._relay.updatedAt = now;
+        rPut_('requests', id, r); rBump_('IN');
+        return { ok: true, id: id, state: 'queued' };
+      }
+      case 'relay_pull': {
+        if (req.heartbeat && typeof req.heartbeat === 'object') rSaveHb_(rHbFrom_(req.heartbeat, now));
+        var seqIn = rSeq_('IN');
+        if (req.seq != null && String(req.seq) === seqIn) return { ok: true, requests: [], outbox: [], kb: null, seq: seqIn, unchanged: true, now: now };
+        var max = Math.max(1, Math.min(50, Number(req.max) || 10));
+        var reqs = rList_('requests').filter(function (x) { return rMeta_(x.data).state === 'queued'; })
+          .sort(function (a, b) { return String(a.data.createdAt || a.data._relay.updatedAt).localeCompare(String(b.data.createdAt || b.data._relay.updatedAt)); })
+          .slice(0, max);
+        var outReq = reqs.map(function (x) { x.data._relay.state = 'delivered'; x.data._relay.deliveredAt = now; x.data._relay.updatedAt = now; rPut_('requests', x.data.id, x.data, x); return x.data; });
+        var outs = rList_('outbox').filter(function (x) { return rMeta_(x.data).state === 'new'; }).slice(0, max);
+        var outOut = outs.map(function (x) { x.data._relay.state = 'delivered'; x.data._relay.deliveredAt = now; x.data._relay.updatedAt = now; rPut_('outbox', x.data.id, x.data, x); return x.data; });
+        var kb = null; var k = rGet_('kb', 'latest');
+        if (k && k.data) { var m = rMeta_(k.data); if (!m.pulledAt || String(m.updatedAt) > String(m.pulledAt)) { kb = k.data.kb || null; m.pulledAt = now; rPut_('kb', 'latest', k.data, k); } }
+        var more = outReq.length >= max || outOut.length >= max;
+        return { ok: true, requests: outReq, outbox: outOut, kb: kb, seq: more ? '' : seqIn, now: now };
+      }
+      case 'relay_push': {
+        var nr = 0, ni = 0, skipped = 0;
+        (Array.isArray(req.responses) ? req.responses : []).slice(0, 100).forEach(function (r) {
+          var id = rId_(r); var ex = rGet_('responses', id);
+          rMeta_(r).state = 'stored'; r._relay.updatedAt = now; rPut_('responses', id, r, ex); nr++;
+        });
+        (Array.isArray(req.inbox) ? req.inbox : []).slice(0, 100).forEach(function (t) {
+          var id = rId_(t); var ex = rGet_('inbox', id);
+          if (ex && ex.data && rMeta_(ex.data).state === 'imported') { skipped++; return; }
+          rMeta_(t).state = 'pending'; t._relay.updatedAt = now; rPut_('inbox', id, t, ex); ni++;
+        });
+        if (nr || ni) rBump_('OUT');
+        return { ok: true, responses: nr, inbox: ni, skipped: skipped, now: now };
+      }
+      case 'relay_sync': {
+        var since = String(req.since || '');
+        var seqOut = rSeq_('OUT');
+        if (since && req.seq != null && String(req.seq) === seqOut) return { ok: true, responses: [], inbox: [], heartbeat: rHeartbeat_(), seq: seqOut, unchanged: true, now: now };
+        var resps = rList_('responses').filter(function (x) { return !since || String(rMeta_(x.data).updatedAt) > since; }).map(function (x) { return x.data; });
+        var inb = rList_('inbox').filter(function (x) { return rMeta_(x.data).state !== 'imported'; }).map(function (x) { return x.data; });
+        return { ok: true, responses: resps, inbox: inb, heartbeat: rHeartbeat_(), seq: seqOut, now: now };
+      }
+      case 'relay_ack': {
+        var n = 0;
+        (Array.isArray(req.inboxIds) ? req.inboxIds : []).slice(0, 200).forEach(function (id) {
+          id = String(id); if (!RELAY_ID.test(id)) return;
+          var ex = rGet_('inbox', id); if (!ex || !ex.data) return;
+          var m = rMeta_(ex.data); m.state = 'imported'; m.ackAt = now; m.updatedAt = now; rPut_('inbox', id, ex.data, ex); n++;
+        });
+        if (n) rBump_('OUT');
+        return { ok: true, acked: n };
+      }
+      case 'relay_outbox': {
+        var no = 0;
+        (Array.isArray(req.items) ? req.items : []).slice(0, 100).forEach(function (o) {
+          var id = rId_(o); var ex = rGet_('outbox', id);
+          rMeta_(o).state = 'new'; o._relay.updatedAt = now; rPut_('outbox', id, o, ex); no++;
+        });
+        if (no) rBump_('IN');
+        return { ok: true, outbox: no };
+      }
+      case 'relay_kb': {
+        if (!req.kb || typeof req.kb !== 'object') throw new Error('kb 객체가 필요합니다.');
+        var hash = String(req.hash || '');
+        var exk = rGet_('kb', 'latest');
+        if (exk && exk.data && hash && exk.data.hash === hash) return { ok: true, unchanged: true };
+        rPut_('kb', 'latest', { hash: hash, kb: req.kb, _relay: { state: 'stored', updatedAt: now, pulledAt: '' } }, exk);
+        rBump_('IN');
+        return { ok: true, stored: true };
+      }
+      case 'relay_heartbeat': {
+        rSaveHb_(rHbFrom_(req, now));
+        return { ok: true };
+      }
+      case 'relay_status': {
+        var rq = rList_('requests');
+        return { ok: true, heartbeat: rHeartbeat_(), now: now, counts: {
+          queued: rq.filter(function (x) { return rMeta_(x.data).state === 'queued'; }).length,
+          delivered: rq.filter(function (x) { return rMeta_(x.data).state === 'delivered'; }).length,
+          inboxPending: rList_('inbox').filter(function (x) { return rMeta_(x.data).state !== 'imported'; }).length } };
+      }
+      case 'relay_cleanup': {
+        var days = Math.max(1, Number(req.olderThanDays) || 30);
+        var cut = new Date(Date.now() - days * 86400000).toISOString(); var trashed = 0;
+        var old = function (x) { return String(rMeta_(x.data).updatedAt || '') < cut; };
+        rList_('inbox').forEach(function (x) { if (x.data._relay.state === 'imported' && old(x)) { x.file.setTrashed(true); trashed++; } });
+        rList_('responses').forEach(function (x) { if (/^(done|failed)$/.test(String(x.data.status)) && old(x)) { x.file.setTrashed(true); trashed++; } });
+        rList_('requests').forEach(function (x) { if (x.data._relay.state === 'delivered' && old(x)) { x.file.setTrashed(true); trashed++; } });
+        rList_('outbox').forEach(function (x) { if (x.data._relay.state === 'delivered' && old(x)) { x.file.setTrashed(true); trashed++; } });
+        return { ok: true, trashed: trashed };
+      }
+      case 'relay_delete': {
+        // 시험·정리용: dir 의 id 파일을 휴지통으로
+        var dir = String(req.dir || ''); if (['requests', 'responses', 'inbox', 'outbox', 'kb'].indexOf(dir) < 0) throw new Error('dir 오류');
+        var exd = rGet_(dir, rId_({ id: req.id })); if (exd) exd.file.setTrashed(true);
+        return { ok: true, trashed: !!exd };
+      }
+      default: return { ok: false, error: 'unknown action' };
+    }
+  } finally {
+    lock.releaseLock();
+  }
 }
